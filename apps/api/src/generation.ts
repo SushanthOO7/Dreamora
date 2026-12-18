@@ -1,7 +1,14 @@
+import { getPromptMemory, memoryContext, type PromptMemoryService, type MemoryResult } from "./memory.js";
+import { fileURLToPath } from "node:url";
+import type { ComfyWorkflow } from "@dreamora/shared";
+import { getComfyUIClient, ComfyUIHttpError, type ComfyUIClient, type ObjectInfoCatalog } from "./comfy-client.js";
+import { repairComfyWorkflow, requireValidatedDag, type WorkflowRepairResult, type WorkflowLLM } from "./workflow-repair.js";
+import { getWorkflowLLM } from "./workflow-llm.js";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 export type GenerationRequest = {
+  projectId?: string | null;
   mode: "image" | "video";
   prompt: string;
   model: string;
@@ -12,6 +19,7 @@ export type GenerationRequest = {
   durationSeconds?: number;
   /** Video-only. Playback frame rate. Clamped to [MIN_VIDEO_FPS, MAX_VIDEO_FPS]. */
   fps?: number;
+  dag?: unknown;
   references?: Array<{
     id: string;
     path: string;
@@ -68,7 +76,14 @@ export type ComfyOutputFile = {
   type: string;
 };
 
-export type GenerationJob = {
+export type ValidatedWorkflowPlan = WorkflowRepairResult & {
+  objectInfoSource: ObjectInfoCatalog["source"];
+  catalogWarning?: string;
+  planningSource: "provided" | "template" | "llm";
+  memory: MemoryResult;
+};
+export type GenerationJob = Partial<ValidatedWorkflowPlan> & {
+  runtimeMode?: "http" | "mock";
   id: string;
   runId: string;
   backend: GenerationBackend;
@@ -136,7 +151,7 @@ function resolveWorkflowPath(mode: "image" | "video"): string | null {
       ? process.env.COMFY_IMAGE_WORKFLOW_PATH ?? process.env.COMFY_WORKFLOW_PATH
       : process.env.COMFY_VIDEO_WORKFLOW_PATH ?? process.env.COMFY_WORKFLOW_PATH;
   if (!configured) {
-    return null;
+    return fileURLToPath(new URL(`../workflows/${mode === "image" ? "comfy-template.json" : "comfy-video-template.json"}`, import.meta.url));
   }
 
   if (path.isAbsolute(configured)) {
@@ -377,76 +392,61 @@ function applyWorkflowTokens(
   return updated;
 }
 
-async function submitToComfy(
+/** Build a DAG and validate/repair it before either returning or submitting it. */
+export async function planComfyWorkflow(
   request: GenerationRequest,
-  runId: string
-): Promise<{ promptId: string; workflowPath: string }> {
-  const comfyUrl = process.env.COMFYUI_URL ?? "http://127.0.0.1:8188";
-  const workflowPath = resolveWorkflowPath(request.mode);
-
-  if (!workflowPath) {
-    throw new Error(
-      request.mode === "image"
-        ? "COMFY_IMAGE_WORKFLOW_PATH (or COMFY_WORKFLOW_PATH) is not configured"
-        : "COMFY_VIDEO_WORKFLOW_PATH (or COMFY_WORKFLOW_PATH) is not configured"
-    );
+  runId = "plan",
+  dependencies: { client?: ComfyUIClient; llm?: WorkflowLLM; signal?: AbortSignal; memory?: PromptMemoryService } = {}
+): Promise<ValidatedWorkflowPlan> {
+  dependencies.signal?.throwIfAborted();
+  const client = dependencies.client ?? getComfyUIClient();
+  const workflowPath = resolveWorkflowPath(request.mode)!;
+  const provided = Object.hasOwn(request, "dag");
+  let draft: unknown;
+  if (provided) {
+    draft = request.dag;
+  } else {
+    const raw = await loadWorkflow(workflowPath);
+    try { draft = JSON.parse(applyWorkflowTokens(raw, request, runId)); }
+    catch (error) { throw new Error(`Workflow JSON parse failed after token substitution: ${error instanceof Error ? error.message : String(error)}`); }
   }
-
-  const rawWorkflow = await loadWorkflow(workflowPath);
-
-  let workflowJson: unknown;
-  try {
-    workflowJson = JSON.parse(applyWorkflowTokens(rawWorkflow, request, runId));
-  } catch (parseError) {
-    throw new Error(
-      `Workflow JSON parse failed after token substitution: ${(parseError as Error).message}`
-    );
+  const catalog = await client.getObjectInfo(dependencies.signal);
+  const memory = await (dependencies.memory ?? getPromptMemory()).search(request.prompt,request.mode,5,dependencies.signal,{projectId:request.projectId});
+  const llm = dependencies.llm ?? getWorkflowLLM(request.prompt);
+  let planningSource: ValidatedWorkflowPlan["planningSource"] = provided ? "provided" : "template";
+  let planningError: string | undefined;
+  if (!provided && llm?.generate) {
+    planningSource = "llm";
+    try { draft = await llm.generate({ prompt: request.prompt + memoryContext(memory), template: draft, objectInfo: catalog.objectInfo, signal: dependencies.signal }); }
+    catch (error) { draft = null; planningError = error instanceof Error ? error.message : "Initial planning failed"; }
   }
+  const result = await repairComfyWorkflow(draft, catalog.objectInfo, llm, 3, dependencies.signal);
+  return { ...result, memory, objectInfoSource: catalog.source, ...(catalog.warning ? { catalogWarning: catalog.warning } : {}), planningSource, ...(planningError && !result.finalValid ? { repairError: planningError + (result.repairError ? `; ${result.repairError}` : "") } : {}) };
+}
 
-  const response = await fetch(`${comfyUrl}/prompt`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      prompt: workflowJson
-    })
-  });
-
-  if (!response.ok) {
-    const body = await response.text().catch(() => "(could not read response body)");
-    throw new Error(formatComfySubmitFailure(response.status, body));
+export class ComfySubmissionFailure extends Error {
+  readonly statusCode: number;
+  readonly comfyStatus?: number;
+  readonly nodeErrors?: unknown;
+  constructor(readonly result: ValidatedWorkflowPlan, cause: unknown) {
+    super(cause instanceof Error ? cause.message : "ComfyUI submission failed", { cause });
+    this.statusCode = cause instanceof ComfyUIHttpError && cause.status < 500 ? 422 : 502;
+    if (cause instanceof ComfyUIHttpError) { this.comfyStatus = cause.status; this.nodeErrors = cause.nodeErrors; }
   }
+}
 
-  const payload = (await response.json()) as { prompt_id?: string };
-  if (!payload.prompt_id) {
-    throw new Error("Comfy response missing prompt_id");
-  }
-
-  return { promptId: payload.prompt_id, workflowPath };
+async function submitToComfy(request: GenerationRequest, runId: string): Promise<{ promptId: string; workflowPath: string; plan: ValidatedWorkflowPlan; runtimeMode: "http" | "mock" }> {
+  const client = getComfyUIClient();
+  const plan = await planComfyWorkflow(request, runId, { client });
+  const dag: ComfyWorkflow = requireValidatedDag(plan);
+  let promptId: string;
+  try { promptId = await client.submitWorkflow(dag); }
+  catch (error) { throw new ComfySubmissionFailure(plan, error); }
+  return { promptId, workflowPath: resolveWorkflowPath(request.mode)!, plan, runtimeMode: client.mode };
 }
 
 async function fetchComfyHistory(promptId: string): Promise<ComfyHistoryResult> {
-  const comfyUrl = process.env.COMFYUI_URL ?? "http://127.0.0.1:8188";
-
-  let response: Response;
-  try {
-    response = await fetch(`${comfyUrl}/history/${promptId}`);
-  } catch {
-    return { status: "running" };
-  }
-
-  if (!response.ok) {
-    return { status: "running" };
-  }
-
-  let payload: Record<string, any>;
-  try {
-    payload = (await response.json()) as Record<string, any>;
-  } catch {
-    return { status: "running" };
-  }
-
+  const payload = await getComfyUIClient().getHistory(promptId);
   const run = payload[promptId];
   if (!run) {
     // Prompt is still queued or executing — Comfy only writes to /history once
@@ -460,8 +460,9 @@ async function fetchComfyHistory(promptId: string): Promise<ComfyHistoryResult> 
   //   - some only emit an `execution_success` entry inside `status.messages`
   //   - the mere presence of the entry in /history already implies execution
   //     finished (ComfyUI does not move prompts to /history until they're done).
-  const messages: unknown[] = Array.isArray(run.status?.messages)
-    ? run.status.messages
+  const status = typeof run.status === "object" ? run.status : undefined;
+  const messages: unknown[] = Array.isArray(status?.messages)
+    ? status.messages
     : [];
   const hasSuccessMessage = messages.some(
     (entry) => Array.isArray(entry) && entry[0] === "execution_success"
@@ -511,7 +512,7 @@ async function fetchComfyHistory(promptId: string): Promise<ComfyHistoryResult> 
   if (
     nodeOutputs.length === 0 &&
     !hasSuccessMessage &&
-    run.status?.completed !== true &&
+    status?.completed !== true &&
     statusStr !== "success"
   ) {
     return { status: "running" };
@@ -585,77 +586,26 @@ export function formatDuration(startMs: number, endMs: number): string {
   return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
 }
 
-export function createSimulatedJob(runId: string, request: GenerationRequest): GenerationJob {
+export async function createComfyOrSimulatedJob(runId: string, request: GenerationRequest): Promise<GenerationJob> {
+  let submission: Awaited<ReturnType<typeof submitToComfy>>;
+  try { submission = await submitToComfy(request, runId); }
+  catch (error) {
+    // Never turn failed validation or failed HTTP submission into simulated success.
+    // Preserve the old video error context while retaining structured errors.
+    if (request.mode === "video" && error instanceof Error && !('result' in error)) {
+      error.message = `Video generation requires successful Comfy submission: ${error.message}`;
+    }
+    throw error;
+  }
   const job: GenerationJob = {
-    id: crypto.randomUUID(),
-    runId,
-    backend: "simulated",
-    status: "queued",
-    mode: request.mode,
-    createdAt: Date.now()
+    ...submission.plan,
+    id: crypto.randomUUID(), runId,
+    backend: submission.runtimeMode === "mock" ? "simulated" : "comfy",
+    runtimeMode: submission.runtimeMode,
+    status: "running", mode: request.mode, createdAt: Date.now(), startedAt: Date.now(),
+    promptId: submission.promptId, workflowPath: submission.workflowPath
   };
-  jobs.set(job.id, job);
-  pruneJobs();
-  return job;
-}
-
-export async function createComfyOrSimulatedJob(
-  runId: string,
-  request: GenerationRequest
-): Promise<GenerationJob> {
-  const comfyEnabled = process.env.COMFY_ENABLED === "1";
-  const jobId = crypto.randomUUID();
-
-  const initial: GenerationJob = {
-    id: jobId,
-    runId,
-    backend: comfyEnabled ? "comfy" : "simulated",
-    status: "queued",
-    mode: request.mode,
-    createdAt: Date.now()
-  };
-  jobs.set(jobId, initial);
-  pruneJobs();
-
-  if (!comfyEnabled) {
-    return initial;
-  }
-
-  try {
-    const submission = await submitToComfy(request, runId);
-    const running: GenerationJob = {
-      ...initial,
-      status: "running",
-      promptId: submission.promptId,
-      workflowPath: submission.workflowPath,
-      startedAt: Date.now()
-    };
-    jobs.set(jobId, running);
-    return running;
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    if (request.mode === "video") {
-      jobs.delete(jobId);
-      throw new Error(`Video generation requires successful Comfy submission: ${reason}`);
-    }
-
-    if (
-      reason.includes("Workflow missing reference image tokens") ||
-      reason.includes("Workflow JSON parse failed after token substitution")
-    ) {
-      jobs.delete(jobId);
-      throw new Error(reason);
-    }
-
-    const fallback: GenerationJob = {
-      ...initial,
-      backend: "simulated",
-      status: "queued",
-      error: reason
-    };
-    jobs.set(jobId, fallback);
-    return fallback;
-  }
+  jobs.set(job.id, job); pruneJobs(); return job;
 }
 
 const POLL_INITIAL_MS = 2000;
@@ -667,7 +617,7 @@ export function startComfyPolling(
   onCompleted: (outputCount: number, durationStr: string) => Promise<void>,
   onFailed: (reason: string, durationStr: string) => Promise<void>
 ): void {
-  if (!job.promptId || job.backend !== "comfy") {
+  if (!job.promptId || (job.backend !== "comfy" && job.runtimeMode !== "mock")) {
     return;
   }
 
@@ -690,6 +640,7 @@ export function startComfyPolling(
     }
 
     try {
+      if (Date.now() - startTime > 15 * 60_000) throw new Error("ComfyUI job exceeded the 15 minute runtime limit");
       const result = await fetchComfyHistory(job.promptId!);
       if (result.status === "running") {
         polling = false;
@@ -717,6 +668,8 @@ export function startComfyPolling(
         await onFailed(failed.error ?? "Generation failed", duration);
         return;
       }
+
+      if (!result.outputCount) throw new Error("ComfyUI completed without output artifacts");
 
       const done: GenerationJob = {
         ...current,
@@ -755,39 +708,5 @@ export function startComfyPolling(
   };
 
   const timer = setTimeout(poll, currentInterval);
-  pollers.set(job.id, timer);
-}
-
-export function startSimulatedProgress(
-  job: GenerationJob,
-  onRunning: () => Promise<void>,
-  onCompleted: (durationStr: string) => Promise<void>
-): void {
-  const startTime = Date.now();
-  jobs.set(job.id, {
-    ...job,
-    status: "running",
-    startedAt: startTime
-  });
-
-  void onRunning();
-
-  const duration = job.mode === "image" ? 3000 : 5500;
-  const timer = setTimeout(async () => {
-    const current = jobs.get(job.id);
-    if (!current) {
-      return;
-    }
-
-    const endTime = Date.now();
-    jobs.set(job.id, {
-      ...current,
-      status: "completed",
-      completedAt: endTime,
-      outputSummary: current.mode === "image" ? "simulated image set" : "simulated video clip"
-    });
-    await onCompleted(formatDuration(startTime, endTime));
-  }, duration);
-
   pollers.set(job.id, timer);
 }

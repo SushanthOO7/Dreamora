@@ -8,6 +8,16 @@ The product direction is:
 2. Push complexity to orchestration and memory retrieval.
 3. Run locally on a single server with ComfyUI, plus optional third-party providers.
 
+## Validated ComfyUI workflows
+
+The backend validates API-format DAGs against live `/object_info` or a pinned snapshot, with scoped LLM repair capped at three attempts. Explicit `COMFYUI_MODE=mock` runs the submit/history/output path without a GPU and labels placeholder outputs. Set `COMFYUI_MODE=http` for real execution; failed validation/submission never becomes simulated rendering. See [configuration, response metadata, and limitations](docs/comfy-workflows.md).
+
+Run `npm test` for Vitest and the existing Node tests, then `npm run typecheck` and `npm run build`.
+
+## MCP clients
+
+The official MCP v2 Streamable HTTP endpoint is `/api/mcp`, with strict schemas, validated planning, node capabilities and prompt-memory tools. See [MCP setup and the tested Cursor config](docs/mcp.md), including optional bearer protection and the official-client smoke command.
+
 ## Stage Status
 
 Implemented:
@@ -94,8 +104,8 @@ Persistence:
 Generation orchestration:
 
 - `POST /api/generation/start` creates run + generation job
-- Attempts Comfy submit when `COMFY_ENABLED=1`
-- Falls back to simulated backend on failure and returns reason
+- Uses `COMFYUI_MODE=http` for real Comfy submission (`COMFY_ENABLED=1` remains a legacy selector)
+- Uses an explicit mock adapter for GPU-free execution; real submission failures fail cleanly
 - `GET /api/generation/:id` polls backend job status
 
 Stage 5 productivity:
@@ -108,11 +118,11 @@ Stage 5 productivity:
 
 Stage 6 orchestration:
 
-- TF-IDF semantic retrieval index for prompts and completed runs
+- Persistent PostgreSQL + pgvector hybrid memory for validated workflows, templates, and reference specs ([setup](docs/prompt-memory.md))
 - Workflow planner endpoint and Studio plan panel
 - Run scoring + policy endpoints for regeneration decisions
 - Generation status now includes policy decision metadata
-- MCP-compatible JSON-RPC orchestration endpoint (`POST /api/mcp`)
+- Official MCP SDK v2 Streamable HTTP endpoint (`/api/mcp`) with automated official-client integration tests
 
 Stage 7 reference library (v1):
 
@@ -227,6 +237,7 @@ python main.py --listen 0.0.0.0 --port 8188
 Create `apps/api/.env`:
 
 ```bash
+COMFYUI_MODE=http
 COMFY_ENABLED=1
 COMFYUI_URL=http://127.0.0.1:8188
 COMFY_WORKFLOW_PATH=workflows/comfy-template.json

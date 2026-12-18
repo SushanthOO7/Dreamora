@@ -1,3 +1,5 @@
+import { getComfyUIClient } from "./comfy-client.js";
+import { WorkflowValidationFailure } from "./workflow-repair.js";
 import cors from "@fastify/cors";
 import multipart from "@fastify/multipart";
 import type { MultipartFile } from "@fastify/multipart";
@@ -8,12 +10,13 @@ import { dashboardResponse, modelRecommendations, orchestrationStrategy } from "
 import "./env.js";
 import {
   createComfyOrSimulatedJob,
+  ComfySubmissionFailure,
   getGenerationJob,
-  startComfyPolling,
-  startSimulatedProgress
+  startComfyPolling
 } from "./generation.js";
-import { createPlan } from "./planner.js";
-import { handleMcpRequest, type McpJsonRpcRequest } from "./mcp.js";
+import { createValidatedPlan } from "./planner.js";
+import { registerMcpRoutes } from "./mcp-http.js";
+import { createDreamoraMcpServices } from "./mcp-services.js";
 import { evaluateRegenerationPolicy } from "./policy.js";
 import {
   evaluateRegeneration,
@@ -24,7 +27,7 @@ import {
   getScoreDistribution,
   getAllScores
 } from "./scoring.js";
-import { getSemanticIndex } from "./semantic.js";
+import { getPromptMemory } from "./memory.js";
 import {
   deleteAssetFile,
   ensureFileExists,
@@ -104,7 +107,7 @@ function toProviderStatus(secretConfigured: boolean, existingStatus: string): st
 }
 
 function cleanText(value: string | undefined): string {
-  return (value ?? "").trim();
+  return typeof value === "string" ? value.trim() : "";
 }
 
 function normalizeModelName(raw: string, mode?: "image" | "video"): string {
@@ -200,7 +203,8 @@ app.get("/health", async () => ({
 }));
 
 app.get("/api/runtime", async () => ({
-  comfyEnabled: process.env.COMFY_ENABLED === "1",
+  comfyEnabled: getComfyUIClient().mode === "http",
+  runtimeMode: getComfyUIClient().mode,
   comfyUrl: process.env.COMFYUI_URL ?? null,
   comfyImageWorkflowPath:
     process.env.COMFY_IMAGE_WORKFLOW_PATH ??
@@ -279,6 +283,9 @@ app.delete<{
       error: "Project delete aborted because one or more asset files are missing."
     };
   }
+
+  await getPromptMemory().deleteProject(request.params.id);
+  for (const asset of preview.assets) await getPromptMemory().deleteReference(asset.id);
 
   try {
     for (const asset of preview.assets) {
@@ -697,6 +704,7 @@ app.delete<{
   }
 
   try {
+    await getPromptMemory().deleteReference(preview.asset.id);
     await deleteAssetFile(preview.asset.filePath);
   } catch (error) {
     reply.code(500);
@@ -784,72 +792,13 @@ app.get("/api/reporting/usage", async () => {
   };
 });
 
-function rebuildSemanticIndex(): void {
-  const index = getSemanticIndex();
-  const { prompts, runs } = getStore();
-
-  index.clear();
-
-  for (const prompt of prompts) {
-    index.addDocument({
-      id: prompt.id,
-      text: `${prompt.title} ${prompt.summary} ${prompt.tags.join(" ")}`,
-      source: "prompt",
-      meta: {
-        title: prompt.title,
-        summary: prompt.summary,
-        tags: prompt.tags,
-        engine: prompt.engine,
-        type: prompt.type
-      }
-    });
-  }
-
-  for (const run of runs) {
-    if (run.status !== "Completed") continue;
-    index.addDocument({
-      id: run.id,
-      text: `${run.title} ${run.engine} ${run.promptExcerpt ?? ""} ${run.output}`,
-      source: "run",
-      meta: {
-        title: run.title,
-        engine: run.engine,
-        mode: run.mode,
-        duration: run.duration,
-        tokensUsed: run.tokensUsed,
-        aspectRatio: run.aspectRatio ?? null,
-        quality: run.quality ?? null,
-        batchSize: run.batchSize ?? null,
-        score: run.score ?? null
-      }
-    });
-  }
-}
-
-function getStudioSuggestions(mode: "image" | "video", query: string) {
+async function getStudioSuggestions(mode: "image" | "video", query: string, projectId: string|null) {
   const { prompts, runs } = getStore();
   const cleanQuery = cleanText(query);
 
-  rebuildSemanticIndex();
-  const index = getSemanticIndex();
-  const completedRuns = runs.filter((run) => run.status === "Completed" && run.mode === mode);
-
-  const promptMatches =
-    cleanQuery.length > 0
-      ? index.search(cleanQuery, 5, "prompt").map((result) => ({
-          id: result.id,
-          title: (result.meta.title as string) ?? "",
-          summary: (result.meta.summary as string) ?? "",
-          tags: (result.meta.tags as string[]) ?? [],
-          score: result.score
-        }))
-      : prompts.slice(0, 5).map((prompt) => ({
-          id: prompt.id,
-          title: prompt.title,
-          summary: prompt.summary,
-          tags: prompt.tags,
-          score: 1
-        }));
+  const retrieval = await getPromptMemory().search(cleanQuery,mode,10,undefined,{projectId});
+  const completedRuns = runs.filter((run) => run.status === "Completed" && run.backend === "comfy" && (run.projectId??null) === projectId && run.mode === mode);
+  const promptMatches = retrieval.matches.filter(m=>m.source !== "workflow").map(m=>({id:m.id,title:m.title,summary:m.text,tags:m.policyTags,score:m.score}));
 
   const modelCounts = new Map<string, number>();
   const ratioCounts = new Map<string, number>();
@@ -897,15 +846,7 @@ function getStudioSuggestions(mode: "image" | "video", query: string) {
         )
       : 0;
 
-  const semanticRunMatches =
-    cleanQuery.length > 0
-      ? index.search(cleanQuery, 5, "run").map((result) => ({
-          id: result.id,
-          title: (result.meta.title as string) ?? "",
-          engine: (result.meta.engine as string) ?? "",
-          score: result.score
-        }))
-      : [];
+  const semanticRunMatches = retrieval.matches.filter(m=>m.source === "workflow").map(m=>({id:m.id,title:m.title,engine:"",score:m.score}));
 
   return {
     mode,
@@ -928,18 +869,20 @@ function getStudioSuggestions(mode: "image" | "video", query: string) {
       averageTokens
     },
     retrieval: {
-      strategy: "tfidf-semantic-v1",
-      indexSize: index.size
+      strategy: retrieval.strategy,
+      status: retrieval.status,
+      warning: retrieval.warning,
+      indexSize: retrieval.matches.length
     }
   };
 }
 
 app.get<{
-  Querystring: { mode?: "image" | "video"; query?: string };
+  Querystring: { mode?: "image" | "video"; query?: string; projectId?: string };
 }>("/api/studio/suggestions", async (request) => {
   const mode = request.query.mode === "video" ? "video" : "image";
   const query = cleanText(request.query.query);
-  return getStudioSuggestions(mode, query);
+  return getStudioSuggestions(mode, query, cleanText(request.query.projectId)||null);
 });
 
 function getRegenerationPolicyDecision(jobId: string) {
@@ -1040,7 +983,7 @@ function resolveReferenceAssetsForGeneration(
 
 // --- Stage 6: Semantic search endpoint ---
 app.get<{
-  Querystring: { query: string; source?: "prompt" | "run"; limit?: string };
+  Querystring: { query: string; source?: "prompt" | "run"; limit?: string; mode?: "image" | "video"; projectId?: string };
 }>("/api/studio/search", async (request, reply) => {
   const query = cleanText(request.query.query);
   if (!query) {
@@ -1048,15 +991,11 @@ app.get<{
     return { error: "query is required" };
   }
 
-  rebuildSemanticIndex();
-  const index = getSemanticIndex();
   const limit = Math.min(20, Math.max(1, Number(request.query.limit) || 10));
-  const source = request.query.source === "prompt" || request.query.source === "run"
-    ? request.query.source
-    : undefined;
-
-  const results = index.search(query, limit, source);
-  return { query, results, indexSize: index.size };
+  const memory = await getPromptMemory().search(query,request.query.mode === "video" ? "video" : "image",limit,undefined,{projectId:cleanText(request.query.projectId)||null,kinds:request.query.source === "run" ? ["workflow"] : request.query.source === "prompt" ? ["template","reference"] : undefined});
+  const source = request.query.source;
+  const results = memory.matches.filter(m=>!source || (source === "run" ? m.source === "workflow" : m.source !== "workflow")).map(m=>({id:m.id,source:m.source === "workflow" ? "run" : "prompt",score:m.score,meta:{title:m.title,text:m.text,workflow:m.workflowJson,referenceSpec:m.referenceSpec}}));
+  return { query, results, indexSize: results.length, retrieval: {strategy:memory.strategy,status:memory.status,warning:memory.warning} };
 });
 
 // --- Stage 6: Workflow planner endpoint ---
@@ -1064,10 +1003,12 @@ app.post<{
   Body: {
     prompt: string;
     mode: "image" | "video";
+    dag?: unknown;
+    projectId?: string;
   };
 }>("/api/studio/plan", async (request, reply) => {
-  const prompt = cleanText(request.body.prompt);
-  const mode = request.body.mode;
+  const prompt = cleanText(request.body?.prompt);
+  const mode = request.body?.mode;
 
   if (!prompt) {
     reply.code(400);
@@ -1090,11 +1031,11 @@ app.post<{
     status: r.status
   }));
 
-  const plan = createPlan(prompt, mode, history, {
+  const plan = await createValidatedPlan(prompt, mode, history, {
     imageModel: process.env.DEFAULT_IMAGE_MODEL ?? "sd_xl_base_1.0.safetensors",
     videoModel: process.env.DEFAULT_VIDEO_MODEL ?? "wan2.2_ti2v_5B_fp16.safetensors"
-  });
-
+  }, { projectId:cleanText(request.body.projectId)||null, resolveModel: normalizeModelName, ...(Object.hasOwn(request.body, "dag") ? { dag: request.body.dag } : {}) });
+  if (!plan.finalValid) reply.code(422);
   return plan;
 });
 
@@ -1103,11 +1044,12 @@ app.post<{
     mode: "image" | "video";
     goal: string;
     constraints?: string[];
+    projectId?: string;
   };
 }>("/api/assistant/plan", async (request, reply) => {
-  const goal = cleanText(request.body.goal);
-  const mode = request.body.mode === "video" ? "video" : "image";
-  const constraints = Array.isArray(request.body.constraints)
+  const goal = cleanText(request.body?.goal);
+  const mode = request.body?.mode === "video" ? "video" : "image";
+  const constraints = Array.isArray(request.body?.constraints)
     ? request.body.constraints.map((item) => cleanText(item)).filter(Boolean)
     : [];
 
@@ -1128,11 +1070,11 @@ app.post<{
   }));
 
   const prompt = [goal, ...constraints].join(". ");
-  const plan = createPlan(prompt, mode, history, {
+  const plan = await createValidatedPlan(prompt, mode, history, {
     imageModel: process.env.DEFAULT_IMAGE_MODEL ?? "sd_xl_base_1.0.safetensors",
     videoModel: process.env.DEFAULT_VIDEO_MODEL ?? "wan2.2_ti2v_5B_fp16.safetensors"
-  });
-
+  }, { projectId:cleanText(request.body.projectId)||null, resolveModel: normalizeModelName });
+  if (!plan.finalValid) reply.code(422);
   return {
     ...plan,
     goal,
@@ -1219,6 +1161,7 @@ app.post<{
     batchSize?: number;
     durationSeconds?: number;
     fps?: number;
+    dag?: unknown;
     projectId?: string;
     referenceAssetIds?: string[];
   };
@@ -1320,13 +1263,15 @@ app.post<{
     job = await createComfyOrSimulatedJob(run.id, {
       mode,
       prompt,
+      projectId,
       model: normalizedModel,
       aspectRatio,
       quality,
       batchSize,
       durationSeconds,
       fps,
-      references
+      references,
+      ...(Object.hasOwn(request.body, "dag") ? { dag: request.body.dag } : {})
     });
   } catch (error) {
     await updateRunFields(run.id, {
@@ -1334,8 +1279,10 @@ app.post<{
       duration: "Failed",
       output: error instanceof Error ? error.message : "Generation request invalid"
     });
-    reply.code(400);
+    reply.code(error instanceof WorkflowValidationFailure ? 422 : error instanceof ComfySubmissionFailure ? error.statusCode : 400);
     return {
+      ...(error instanceof WorkflowValidationFailure || error instanceof ComfySubmissionFailure ? error.result : {}),
+      ...(error instanceof ComfySubmissionFailure ? { comfyStatus: error.comfyStatus, nodeErrors: error.nodeErrors, stage: "submission" } : {}),
       error:
         error instanceof Error
           ? error.message
@@ -1343,21 +1290,29 @@ app.post<{
     };
   }
 
-  if (job.backend === "comfy" && job.status === "running") {
+  if (job.promptId && job.status === "running") {
     await updateRunStatus(run.id, "Running");
     startComfyPolling(
       job,
       async (outputCount, duration) => {
         const output =
           mode === "image"
-            ? `${Math.max(1, outputCount)} image(s)`
-            : `${Math.max(1, outputCount)} clip artifact(s)`;
+            ? `${outputCount} image(s)`
+            : `${outputCount} clip artifact(s)`;
         await updateRunFields(run.id, {
           status: "Completed",
           duration,
-          backend: "comfy",
+          backend: job.backend,
           output
         });
+
+        // A memory outage must never turn successful GPU execution into a failed run.
+        if ((!projectId || getStore().projects.some(p=>p.id===projectId)) && job.runtimeMode === "http" && job.finalValid && job.dag) {
+          try {
+            const catalog = await getComfyUIClient().getObjectInfo();
+            await getPromptMemory().rememberCompleted({kind:"workflow",mode,intentText:prompt,policyTags:[],projectId,sourceRunId:run.id,workflowJson:job.dag,status:"completed",runtimeMode:job.runtimeMode},catalog.objectInfo);
+          } catch { app.log.warn("Validated run completed but prompt-memory writeback failed"); }
+        }
 
         const policy = getRegenerationPolicyDecision(job.id);
         if (policy?.shouldRegenerate) {
@@ -1370,7 +1325,7 @@ app.post<{
         await updateRunFields(run.id, {
           status: "Failed",
           duration,
-          backend: "comfy",
+          backend: job.backend,
           output: reason
         });
 
@@ -1382,30 +1337,6 @@ app.post<{
         }
       }
     );
-  } else {
-    await updateRunStatus(run.id, "Running");
-    startSimulatedProgress(
-      job,
-      async () => {
-        await updateRunStatus(run.id, "Running");
-      },
-      async (duration) => {
-        const output = mode === "image" ? `${batchSize} image(s)` : `${aspectRatio} clip`;
-        await updateRunFields(run.id, {
-          status: "Completed",
-          duration,
-          backend: "simulated",
-          output
-        });
-
-        const policy = getRegenerationPolicyDecision(job.id);
-        if (policy?.shouldRegenerate) {
-          await updateRunFields(run.id, {
-            output: `${output} - policy recommends retry`
-          });
-        }
-      }
-    );
   }
 
   return {
@@ -1413,8 +1344,17 @@ app.post<{
     runId: run.id,
     status: job.status,
     backend: job.backend,
-    fallbackReason: job.error ?? null,
-    workflowPath: job.workflowPath ?? null
+    fallbackReason: job.runtimeMode === "mock" ? job.catalogWarning ?? "Explicit mock execution" : job.error ?? null,
+    workflowPath: job.workflowPath ?? null,
+    dag: job.dag,
+    initialValid: job.initialValid,
+    finalValid: job.finalValid,
+    repairAttempts: job.repairAttempts,
+    validationErrors: job.validationErrors,
+    validationHistory: job.validationHistory,
+    objectInfoSource: job.objectInfoSource,
+    runtimeMode: job.runtimeMode,
+    catalogWarning: job.catalogWarning
   };
 });
 
@@ -1444,6 +1384,14 @@ app.get<{
     outputSummary: job.outputSummary ?? null,
     workflowPath: job.workflowPath ?? null,
     outputs,
+    dag: job.dag,
+    initialValid: job.initialValid,
+    finalValid: job.finalValid,
+    repairAttempts: job.repairAttempts,
+    validationErrors: job.validationErrors,
+    validationHistory: job.validationHistory,
+    objectInfoSource: job.objectInfoSource,
+    runtimeMode: job.runtimeMode,
     policy:
       job.status === "completed" || job.status === "failed"
         ? getRegenerationPolicyDecision(job.id)
@@ -1470,31 +1418,16 @@ app.get<{
   }
 
   const file = files[index];
-  const comfyUrl = process.env.COMFYUI_URL ?? "http://127.0.0.1:8188";
-  const viewUrl = new URL(`${comfyUrl}/view`);
-  viewUrl.searchParams.set("filename", file.filename);
-  if (file.subfolder) viewUrl.searchParams.set("subfolder", file.subfolder);
-  viewUrl.searchParams.set("type", file.type || "output");
-
-  const headers: Record<string, string> = {};
-  const range = request.headers.range;
-  if (typeof range === "string") {
-    headers.range = range;
-  }
-
   let upstream: Response;
   try {
-    upstream = await fetch(viewUrl.toString(), { headers });
+    upstream = await getComfyUIClient().getOutput(file, typeof request.headers.range === "string" ? request.headers.range : undefined);
   } catch (error) {
     reply.code(502);
-    return {
-      error: `Failed to reach ComfyUI: ${
-        error instanceof Error ? error.message : String(error)
-      }`
-    };
+    return { error: `Failed to reach ComfyUI: ${error instanceof Error ? error.message : String(error)}` };
   }
 
   if (!upstream.ok && upstream.status !== 206) {
+    await upstream.body?.cancel();
     reply.code(upstream.status);
     return { error: `Comfy /view returned ${upstream.status}` };
   }
@@ -1537,89 +1470,13 @@ app.get<{
   return decision;
 });
 
-app.post<{
-  Body: McpJsonRpcRequest;
-}>("/api/mcp", async (request, reply) => {
-  const mcpHandlers = {
-    searchMemory: (mode: "image" | "video", query: string) =>
-      getStudioSuggestions(mode, query),
-    createPlan: (mode: "image" | "video", goal: string, constraints: string[]) => {
-      const { runs } = getStore();
-      const history = runs.map((run) => ({
-        engine: run.engine,
-        mode: run.mode,
-        quality: run.quality,
-        aspectRatio: run.aspectRatio,
-        batchSize: run.batchSize,
-        score: run.score,
-        status: run.status
-      }));
-
-      return createPlan([goal, ...constraints].join(". "), mode, history, {
-        imageModel: process.env.DEFAULT_IMAGE_MODEL ?? "sd_xl_base_1.0.safetensors",
-        videoModel: process.env.DEFAULT_VIDEO_MODEL ?? "wan2.2_ti2v_5B_fp16.safetensors"
-      });
-    },
-    startGeneration: async (input: {
-      mode: "image" | "video";
-      prompt: string;
-      model: string;
-      aspectRatio: string;
-      quality: "Standard" | "High" | "Ultra";
-      batchSize?: number;
-      projectId?: string;
-      referenceAssetIds?: string[];
-    }) => {
-      const injected = await app.inject({
-        method: "POST",
-        url: "/api/generation/start",
-        payload: input
-      });
-
-      if (injected.statusCode >= 400) {
-        throw new Error(injected.body || `Generation failed (${injected.statusCode})`);
-      }
-
-      return injected.json() as {
-        jobId: string;
-        runId: string;
-        status: "queued" | "running" | "completed" | "failed";
-        backend: "comfy" | "simulated";
-        fallbackReason: string | null;
-        workflowPath: string | null;
-      };
-    },
-    getGenerationStatus: (jobId: string) => {
-      const job = getGenerationJob(jobId);
-      if (!job) {
-        return null;
-      }
-      return {
-        id: job.id,
-        runId: job.runId,
-        status: job.status,
-        backend: job.backend,
-        error: job.error ?? null,
-        outputSummary: job.outputSummary ?? null,
-        workflowPath: job.workflowPath ?? null
-      };
-    },
-    evaluateRegeneration: (jobId: string) => getRegenerationPolicyDecision(jobId)
-  };
-
-  const response = await handleMcpRequest(request.body ?? {}, mcpHandlers);
-
-  if (response.error) {
-    if (response.error.code === -32600 || response.error.code === -32602) {
-      reply.code(400);
-    } else if (response.error.code === -32601) {
-      reply.code(404);
-    } else {
-      reply.code(500);
-    }
-  }
-
-  return response;
+const mcpTimeout = Number(process.env.MCP_TOOL_TIMEOUT_MS ?? 135_000);
+if (!Number.isInteger(mcpTimeout) || mcpTimeout < 100 || mcpTimeout > 300_000) throw new Error("MCP_TOOL_TIMEOUT_MS must be between 100 and 300000");
+await registerMcpRoutes(app, createDreamoraMcpServices(), {
+  bearerToken: process.env.MCP_BEARER_TOKEN || undefined,
+  allowedHosts: process.env.MCP_ALLOWED_HOSTS?.split(",").map(v => v.trim()).filter(Boolean),
+  allowedOrigins: process.env.MCP_ALLOWED_ORIGINS?.split(",").map(v => v.trim()).filter(Boolean),
+  toolTimeoutMs: mcpTimeout
 });
 
 app.get("/api/jobs/templates", async () => ({

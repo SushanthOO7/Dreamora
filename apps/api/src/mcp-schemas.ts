@@ -1,0 +1,15 @@
+import * as z from "zod/v4";
+export const errorSchema=z.strictObject({nodeId:z.string().nullable(),field:z.string(),expectedType:z.string(),actualType:z.string(),reason:z.string(),cyclePath:z.array(z.string()).optional()});
+const nodeSchema=z.strictObject({class_type:z.string(),inputs:z.record(z.string(),z.json()),_meta:z.json().optional()});
+export const dagSchema=z.record(z.string(),nodeSchema);
+export const memoryInput=z.strictObject({projectId:z.string().trim().min(1).max(200).optional(),query:z.string().trim().min(1).max(8000),mode:z.enum(["image","video"]).default("image"),limit:z.number().int().min(1).max(50).default(5)});
+export const memoryOutput=z.strictObject({strategy:z.literal("pgvector-fts-rrf"),status:z.enum(["ready","unavailable"]),warning:z.string().optional(),matches:z.array(z.strictObject({id:z.string(),source:z.enum(["workflow","template","reference"]),title:z.string(),text:z.string(),score:z.number().finite(),workflowJson:z.json(),referenceSpec:z.strictObject({assetId:z.string(),mimeType:z.string(),role:z.enum(["primary","secondary"]),weight:z.number(),description:z.string()}).nullable(),policyTags:z.array(z.string())}))});
+export const planInput=z.strictObject({projectId:z.string().trim().min(1).max(200).optional(),intent:z.string().trim().min(1).max(8000),mode:z.enum(["image","video"]).default("image"),style:z.string().trim().max(1000).optional(),policyConstraints:z.array(z.string().trim().min(1).max(1000)).max(20).default([])});
+export const planOutput=z.strictObject({dag:dagSchema,initialValid:z.boolean(),finalValid:z.literal(true),repairAttempts:z.number().int().min(0).max(3),validationErrors:z.array(errorSchema).length(0),validationHistory:z.array(z.strictObject({attempt:z.number().int(),errors:z.array(errorSchema)})),objectInfoSource:z.enum(["live","snapshot","mock"]),planningSource:z.enum(["provided","template","llm"]),catalogWarning:z.string().optional(),memory:memoryOutput});
+export const validateInput=z.strictObject({dag:z.json()});
+export const validateOutput=z.strictObject({valid:z.boolean(),errors:z.array(errorSchema),topologicalOrder:z.array(z.string()),cyclePath:z.array(z.string()).nullable(),objectInfoSource:z.enum(["live","snapshot","mock"]),catalogWarning:z.string().optional()});
+export const nodesInput=z.strictObject({query:z.string().trim().max(1000).default(""),limit:z.number().int().min(1).max(100).default(50)});
+export const nodesOutput=z.strictObject({objectInfoSource:z.enum(["live","snapshot","mock"]),catalogWarning:z.string().optional(),total:z.number().int().nonnegative(),nodes:z.array(z.strictObject({classType:z.string(),requiredInputs:z.record(z.string(),z.json()),optionalInputs:z.record(z.string(),z.json()),outputs:z.array(z.string()),outputNode:z.boolean()}))});
+export type PlanInput=z.infer<typeof planInput>;
+export type MemoryInput=z.infer<typeof memoryInput>;
+export type MemoryOutput=z.infer<typeof memoryOutput>;

@@ -1,3 +1,8 @@
+import type { PromptMemoryService } from "./memory.js";
+import type { ComfyUIClient } from "./comfy-client.js";
+import type { WorkflowLLM } from "./workflow-repair.js";
+import { planComfyWorkflow, type ValidatedWorkflowPlan } from "./generation.js";
+
 /**
  * Workflow planner: analyzes a prompt and generates a multi-step
  * generation recipe based on mode, content signals, and historical
@@ -363,4 +368,16 @@ function buildReasoning(
   parts.push(`Complexity: ${signals.complexity}.`);
 
   return parts.join(" ");
+}
+
+/** Preserve the UI recipe while attaching the executable, validated workflow and repair record. */
+export async function createValidatedPlan(
+  prompt: string, mode: "image" | "video", history: RunHistory[],
+  defaults: { imageModel: string; videoModel: string },
+  options: { projectId?: string | null; memory?: PromptMemoryService; client?: ComfyUIClient; llm?: WorkflowLLM; signal?: AbortSignal; dag?: unknown; resolveModel?: (model: string, mode: "image" | "video") => string } = {}
+): Promise<GenerationPlan & ValidatedWorkflowPlan> {
+  const recipe = createPlan(prompt, mode, history, defaults);
+  const model = options.resolveModel?.(recipe.recommendedSettings.model, mode) ?? recipe.recommendedSettings.model;
+  const validated = await planComfyWorkflow({ mode, prompt, projectId: options.projectId, ...recipe.recommendedSettings, model, ...(Object.hasOwn(options, "dag") ? { dag: options.dag } : {}) }, "plan", { memory: options.memory, client: options.client, llm: options.llm, signal: options.signal });
+  return { ...recipe, ...validated };
 }

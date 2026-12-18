@@ -10,10 +10,15 @@
     "dev": "npm run build -w packages/shared && concurrently \"npm run dev -w packages/shared\" \"npm run dev -w apps/api\" \"npm run dev -w apps/web\"",
     "build": "npm run build -w packages/shared && npm run build -w apps/api && npm run build -w apps/web",
     "lint": "npm run lint -w apps/web",
-    "typecheck": "npm run build -w packages/shared && npm run typecheck -w apps/api && npm run typecheck -w apps/web"
+    "typecheck": "npm run build -w packages/shared && npm run typecheck -w apps/api && npm run typecheck -w apps/web",
+    "test": "npm run build -w packages/shared && vitest run && node --import tsx --test apps/api/src/workflow.test.ts",
+    "memory:migrate": "npm run memory:migrate -w apps/api",
+    "memory:ingest": "npm run memory:ingest -w apps/api",
+    "test:memory:db": "MEMORY_DB_TESTS=1 vitest run apps/api/src/memory.db.spec.ts"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",
-    "typescript": "^5.8.3"
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.7"
   }
 }
