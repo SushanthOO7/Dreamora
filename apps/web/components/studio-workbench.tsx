@@ -166,6 +166,7 @@ export function StudioWorkbench({
   const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       abortRef.current?.abort();
@@ -231,8 +232,9 @@ export function StudioWorkbench({
     const formData = new FormData();
     formData.set("file", file);
     formData.set("scope", assetScope);
-    formData.set("role", "secondary");
-    formData.set("weight", "0.5");
+    const isPrimary = !assets.some((asset) => asset.role === "primary");
+    formData.set("role", isPrimary ? "primary" : "secondary");
+    formData.set("weight", isPrimary ? "1" : "0.5");
     if (selectedProjectId) formData.set("projectId", selectedProjectId);
     try {
       await uploadAsset(formData);
@@ -279,9 +281,9 @@ export function StudioWorkbench({
   }, [modelGroups, state.selectedModel]);
 
   function applyPreset(preset: PromptPreset) {
-    dispatch({ type: "SET_PROMPT", text: preset.summary });
     if (preset.type.toLowerCase().includes("video")) handleMode("video");
     else handleMode("image");
+    dispatch({ type: "SET_PROMPT", text: preset.summary });
   }
 
   async function pollGeneration(jobId: string, signal: AbortSignal) {

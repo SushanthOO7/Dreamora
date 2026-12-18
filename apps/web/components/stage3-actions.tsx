@@ -40,7 +40,8 @@ export function CreateProjectForm() {
       className="panel rounded-[30px] p-5"
       onSubmit={(event) => {
         event.preventDefault();
-        const formData = new FormData(event.currentTarget);
+        const form = event.currentTarget;
+        const formData = new FormData(form);
         const payload = {
           name: String(formData.get("name") ?? "").trim(),
           format: String(formData.get("format") ?? "").trim(),
@@ -61,7 +62,7 @@ export function CreateProjectForm() {
           try {
             await createProject(payload);
             setSuccess("Project created.");
-            (event.currentTarget as HTMLFormElement).reset();
+            form.reset();
             router.refresh();
           } catch {
             setError("Could not create project.");
@@ -167,7 +168,8 @@ export function CreatePromptForm() {
       className="panel rounded-[30px] p-5"
       onSubmit={(event) => {
         event.preventDefault();
-        const formData = new FormData(event.currentTarget);
+        const form = event.currentTarget;
+        const formData = new FormData(form);
         const rawTags = String(formData.get("tags") ?? "");
         const payload = {
           title: String(formData.get("title") ?? "").trim(),
@@ -193,7 +195,7 @@ export function CreatePromptForm() {
           try {
             await createPrompt(payload);
             setSuccess("Prompt preset created.");
-            (event.currentTarget as HTMLFormElement).reset();
+            form.reset();
             router.refresh();
           } catch {
             setError("Could not create prompt preset.");
@@ -235,7 +237,8 @@ export function ProviderActions({
         className="panel rounded-[30px] p-5"
         onSubmit={(event) => {
           event.preventDefault();
-          const formData = new FormData(event.currentTarget);
+          const form = event.currentTarget;
+          const formData = new FormData(form);
           const payload = {
             name: String(formData.get("name") ?? "").trim(),
             category: String(formData.get("category") ?? "").trim(),
@@ -257,7 +260,7 @@ export function ProviderActions({
             try {
               await createProvider(payload);
               setMessage("Provider created.");
-              (event.currentTarget as HTMLFormElement).reset();
+              form.reset();
               router.refresh();
             } catch {
               setError("Could not create provider.");
