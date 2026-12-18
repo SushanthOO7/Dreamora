@@ -11,7 +11,11 @@ import valid from "../../../packages/shared/src/fixtures/comfy-valid-workflow.js
 let child: ChildProcess, server: Server, root: string, base: string, rejectPrompt = false;
 beforeAll(async () => {
   server = createServer((req,res) => {
-    if (req.url === "/object_info") return res.end(JSON.stringify(getComfyObjectInfoSnapshot()));
+    if (req.url === "/object_info") {
+      const info = getComfyObjectInfoSnapshot();
+      (info.CheckpointLoaderSimple.input.required!.ckpt_name[0] as string[]).push("flux/portrait.ckpt");
+      return res.end(JSON.stringify(info));
+    }
     if (req.url === "/prompt") {
       if (rejectPrompt) {res.statusCode=400;return res.end(JSON.stringify({error:{type:"prompt_outputs_failed_validation"},node_errors:{"7":{errors:[{type:"custom_validation",message:"Remote custom validation failed"}]}}}));}
       return res.end('{"prompt_id":"http-api-test"}');
@@ -34,4 +38,18 @@ it("executes a validated DAG through live metadata, HTTP prompt/history and medi
 it("returns local repair metadata and structured remote node errors on rejected submission",async()=>{
   rejectPrompt=true;
   const response=await start();expect(response.status).toBe(422);expect(await response.json()).toMatchObject({finalValid:true,initialValid:true,repairAttempts:0,comfyStatus:400,nodeErrors:{"7":{errors:[{type:"custom_validation",message:"Remote custom validation failed"}]}}});
+});
+
+it("discovers installed checkpoints from live metadata without friendly-name substitution",async()=>{
+ const response=await fetch(base+"/api/models/installed");
+ expect(response.status).toBe(200);
+ const catalog=await response.json();
+ expect(catalog).toMatchObject({source:"live",connected:true});
+ expect(catalog.models).toEqual(expect.arrayContaining([expect.objectContaining({filename:"put_checkpoints.safetensors",modes:expect.arrayContaining(["image"])})]));
+});
+
+it("preserves discovered checkpoint subpaths with legacy alias words",async()=>{
+ rejectPrompt=false;
+ const response=await fetch(base+"/api/generation/start",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({mode:"image",prompt:"portrait",model:"flux/portrait.ckpt",quality:"Standard",aspectRatio:"1:1"})});
+ expect(response.status).toBe(200);
 });

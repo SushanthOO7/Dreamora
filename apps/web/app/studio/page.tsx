@@ -12,7 +12,7 @@ export default async function StudioPage() {
   return (
     <WorkspaceShell
       title="Generation Studio"
-      description="A minimal production surface for image and video generation, with provider-aware models and a live workflow execution view."
+      description="Turn an idea into an image or video. Choose an installed model and make it yours."
     >
       <StudioWorkbench
         providers={providers}

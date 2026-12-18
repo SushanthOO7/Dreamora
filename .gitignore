@@ -8,3 +8,6 @@ coverage
 .env.local
 npm-debug.log*
 .claude
+# Browser test artifacts
+/test-results/
+/playwright-report/

@@ -1,3 +1,4 @@
+import { buildModelCatalog, readConfiguredWorkflows } from "./model-catalog.js";
 import { getComfyUIClient } from "./comfy-client.js";
 import { WorkflowValidationFailure } from "./workflow-repair.js";
 import cors from "@fastify/cors";
@@ -116,10 +117,8 @@ function normalizeModelName(raw: string, mode?: "image" | "video"): string {
     return text;
   }
 
-  const filenameMatch = text.match(/[A-Za-z0-9._-]+\.safetensors/i);
-  if (filenameMatch) {
-    return filenameMatch[0];
-  }
+  // Preserve ComfyUI subfolder names and spaces in discovered filenames.
+  if (/\.(safetensors|ckpt|gguf|pt|pth|bin)$/i.test(text)) return text;
 
   const lower = text.toLowerCase();
   const hasFlux = lower.includes("dreamora flux local") || lower.includes("flux");
@@ -217,6 +216,13 @@ app.get("/api/runtime", async () => ({
 }));
 
 app.get("/api/dashboard", async () => dashboardResponse);
+app.get("/api/models/installed", async () => {
+  const [catalog, workflows] = await Promise.all([getComfyUIClient().getObjectInfo(undefined, true), readConfiguredWorkflows()]);
+  return buildModelCatalog(catalog, workflows, {
+    image: process.env.DEFAULT_IMAGE_MODEL?.trim() || "sd_xl_base_1.0.safetensors",
+    video: process.env.DEFAULT_VIDEO_MODEL?.trim() || "wan2.2_ti2v_5B_fp16.safetensors"
+  });
+});
 app.get("/api/models/recommendations", async () => modelRecommendations);
 app.get("/api/strategy", async () => orchestrationStrategy);
 

@@ -462,3 +462,15 @@ export function deriveModelsFromProviders(providers: ProviderConfig[]): StudioMo
     videoModels: uniqueVideo.length > 0 ? uniqueVideo : ["Wan 2.2 5B"]
   };
 }
+
+export type InstalledModelCatalog = {
+  source: "live" | "snapshot" | "mock";
+  connected: boolean;
+  warning: string | null;
+  models: Array<{ id: string; filename: string; loader: string; modes: Array<"image" | "video">; reason: string | null }>;
+};
+export async function getInstalledModels(signal?: AbortSignal): Promise<InstalledModelCatalog> {
+  const response = await fetch(`${API_URL}/api/models/installed`, { cache: "no-store", signal });
+  if (!response.ok) throw new Error(`Could not discover models (${response.status}). Check the API and retry.`);
+  return response.json();
+}

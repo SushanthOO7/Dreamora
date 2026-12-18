@@ -9,7 +9,12 @@
       {
         "name": "next"
       }
-    ]
+    ],
+    "paths": {
+      "@/*": [
+        "./apps/web/*"
+      ]
+    }
   },
   "include": [
     "next-env.d.ts",

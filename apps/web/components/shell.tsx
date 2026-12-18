@@ -100,7 +100,7 @@ export function Shell() {
         <div className="mx-auto max-w-[1200px] px-6 pt-4">
           <nav className="panel-strong flex items-center justify-between rounded-full px-6 py-3">
             <Link href="/" className="flex items-center gap-2.5">
-              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent)] text-xs font-bold text-white">
+              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--primary)] text-xs font-bold text-white">
                 D
               </div>
               <span className="text-base font-semibold tracking-tight">
@@ -122,7 +122,7 @@ export function Shell() {
 
             <Link
               href="/studio"
-              className="flex items-center gap-2 rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-medium text-white transition-transform hover:scale-[1.02] active:scale-[0.98]"
+              className="flex items-center gap-2 rounded-full bg-[var(--primary)] px-4 py-2 text-sm font-medium text-white transition-transform hover:scale-[1.02] active:scale-[0.98]"
             >
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M7 17L17 7M7 7h10v10" />
@@ -169,7 +169,7 @@ export function Shell() {
           >
             <Link
               href="/studio"
-              className="flex items-center gap-2 rounded-full bg-[var(--accent)] px-6 py-3 text-sm font-medium text-white shadow-lg shadow-black/10 transition-transform hover:scale-[1.03] active:scale-[0.97]"
+              className="flex items-center gap-2 rounded-full bg-[var(--primary)] px-6 py-3 text-sm font-medium text-white shadow-lg shadow-black/10 transition-transform hover:scale-[1.03] active:scale-[0.97]"
             >
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M12 5l0 14M5 12l14 0" />
@@ -303,7 +303,7 @@ export function Shell() {
             <div className="mt-8 flex flex-wrap items-center justify-center gap-4">
               <Link
                 href="/studio"
-                className="rounded-full bg-[var(--accent)] px-7 py-3.5 text-sm font-medium text-white shadow-lg shadow-black/10 transition-transform hover:scale-[1.03] active:scale-[0.97]"
+                className="rounded-full bg-[var(--primary)] px-7 py-3.5 text-sm font-medium text-white shadow-lg shadow-black/10 transition-transform hover:scale-[1.03] active:scale-[0.97]"
               >
                 Launch Studio
               </Link>
@@ -322,7 +322,7 @@ export function Shell() {
       <footer className="relative z-10 mx-auto max-w-[1100px] px-6 pb-10">
         <div className="flex items-center justify-between border-t border-[var(--line)] pt-6">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent)] text-[10px] font-bold text-white">
+            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--primary)] text-[10px] font-bold text-white">
               D
             </div>
             <span className="text-sm font-medium text-[var(--foreground)]/50">

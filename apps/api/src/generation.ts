@@ -145,7 +145,7 @@ function qualityToSteps(quality: "Standard" | "High" | "Ultra"): number {
   return 20;
 }
 
-function resolveWorkflowPath(mode: "image" | "video"): string | null {
+export function resolveWorkflowPath(mode: "image" | "video"): string | null {
   const configured =
     mode === "image"
       ? process.env.COMFY_IMAGE_WORKFLOW_PATH ?? process.env.COMFY_WORKFLOW_PATH

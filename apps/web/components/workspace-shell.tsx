@@ -2,37 +2,53 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { motion, AnimatePresence } from "framer-motion";
 import type { Route } from "next";
-import { PageTransition } from "./motion-wrapper";
+import {
+  Aperture,
+  Images,
+  FolderOpen,
+  LayoutGrid,
+  BookOpen,
+  History,
+  ChartNoAxesColumn,
+  Settings2,
+  Plug,
+} from "lucide-react";
+import {
+  ModelCatalogProvider,
+  useModelCatalog,
+} from "../lib/use-model-catalog";
+import { cn } from "../lib/utils";
 
 const navigation = [
-  {
-    href: "/studio",
-    label: "Studio",
-    icon: (
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-        <rect x="3" y="3" width="18" height="18" rx="3" />
-        <path d="M9 12h6M12 9v6" />
-      </svg>
-    )
-  },
-  {
-    href: "/reports",
-    label: "Reports",
-    icon: (
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M12 20V10M6 20V4M18 20v-6" />
-      </svg>
-    )
-  }
-] as const satisfies ReadonlyArray<{ href: Route; label: string; icon: React.ReactNode }>;
+  { href: "/studio", label: "Studio", icon: Images },
+  { href: "/models", label: "Models", icon: LayoutGrid },
+  { href: "/projects", label: "Projects", icon: FolderOpen },
+  { href: "/prompts", label: "Prompts", icon: BookOpen },
+  { href: "/runs", label: "Run history", icon: History },
+  { href: "/reports", label: "Reports", icon: ChartNoAxesColumn },
+  { href: "/providers", label: "Providers", icon: Plug },
+  { href: "/settings", label: "Settings", icon: Settings2 },
+] as const;
 
-export function WorkspaceShell({
+type WorkspaceShellProps = {
+  title: string;
+  description: string;
+  actions?: React.ReactNode;
+  children: React.ReactNode;
+};
+export function WorkspaceShell(props: WorkspaceShellProps) {
+  return (
+    <ModelCatalogProvider>
+      <WorkspaceContent {...props} />
+    </ModelCatalogProvider>
+  );
+}
+function WorkspaceContent({
   title,
   description,
   actions,
-  children
+  children,
 }: {
   title: string;
   description: string;
@@ -40,108 +56,85 @@ export function WorkspaceShell({
   children: React.ReactNode;
 }) {
   const pathname = usePathname();
-
+  const { catalog, loading } = useModelCatalog();
   return (
-    <main className="min-h-screen">
-      <div className="grid-fade fixed inset-0 opacity-40" />
-
-      <div className="relative mx-auto grid min-h-screen max-w-[1500px] gap-5 px-4 py-4 lg:grid-cols-[240px_1fr] lg:px-6">
-        {/* ── Sidebar ──────────────────────────────── */}
-        <aside className="panel-strong sticky top-4 h-fit rounded-[28px] p-4 lg:p-5">
+    <main className="workspace min-h-screen bg-background">
+      <div className="mx-auto flex max-w-[1600px] flex-col lg:min-h-screen lg:flex-row">
+        <aside className="flex shrink-0 flex-col gap-6 border-b px-5 py-5 lg:sticky lg:top-0 lg:h-screen lg:w-56 lg:border-r lg:border-b-0 lg:px-5 lg:py-8">
           <Link
             href="/"
-            className="flex items-center gap-3 rounded-[20px] border border-[var(--line)] bg-white/60 px-4 py-3.5 transition-colors hover:bg-white/80"
+            className="flex items-center gap-3 px-2"
+            aria-label="Dreamora home"
           >
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent)] text-sm font-bold text-white">
-              D
-            </div>
-            <div>
-              <p className="text-sm font-semibold tracking-tight">Dreamora</p>
-              <p className="text-[11px] text-[var(--foreground)]/40">
-                AI Generation
-              </p>
-            </div>
-          </Link>
-
-          <nav className="mt-5 space-y-1">
-            {navigation.map((item) => {
-              const active = pathname === item.href;
-
-              return (
-                <Link
-                  key={item.href}
-                  href={item.href}
-                  className="relative block"
-                >
-                  <div
-                    className={[
-                      "flex items-center gap-3 rounded-[18px] px-4 py-3 text-sm transition-all duration-200",
-                      active
-                        ? "bg-[var(--accent)] text-white font-medium shadow-md shadow-black/10"
-                        : "text-[var(--foreground)]/55 hover:bg-white/60 hover:text-[var(--foreground)]"
-                    ].join(" ")}
-                  >
-                    <span className={active ? "opacity-100" : "opacity-50"}>
-                      {item.icon}
-                    </span>
-                    {item.label}
-                  </div>
-                </Link>
-              );
-            })}
-          </nav>
-
-          {/* Mini status */}
-          <div className="mt-6 rounded-[18px] border border-[var(--line)] bg-white/50 px-4 py-3.5">
-            <div className="flex items-center gap-2">
-              <span className="h-2 w-2 rounded-full bg-[var(--success)] animate-pulse" />
-              <span className="text-xs font-medium text-[var(--foreground)]/50">
-                System online
+            <Aperture className="size-7" />
+            <span className="text-lg font-semibold tracking-tight">
+              Dreamora
+              <span className="mt-0.5 block text-xs font-normal tracking-normal text-muted-foreground">
+                Your creative workspace
               </span>
+            </span>
+          </Link>
+          <nav
+            aria-label="Workspace"
+            className="flex gap-1 overflow-x-auto pb-1 lg:flex-col lg:overflow-visible lg:pb-0"
+          >
+            {navigation.map((item) => (
+              <Link
+                key={item.href}
+                href={item.href as Route}
+                aria-current={pathname === item.href ? "page" : undefined}
+                className={cn(
+                  "flex shrink-0 items-center gap-3 rounded-lg px-3 py-2.5 text-sm transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                  pathname === item.href
+                    ? "bg-primary font-medium text-primary-foreground"
+                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                )}
+              >
+                <item.icon className="size-4" />
+                {item.label}
+              </Link>
+            ))}
+          </nav>
+          <div
+            className="mt-auto hidden border-t px-2 pt-5 lg:block"
+            aria-live="polite"
+          >
+            <div className="flex items-center gap-2 text-sm">
+              <span
+                className={cn(
+                  "size-1.5 rounded-full",
+                  catalog?.connected ? "bg-emerald-700" : "bg-muted-foreground",
+                )}
+              />
+              {loading
+                ? "Checking runtime…"
+                : catalog?.connected
+                  ? "ComfyUI connected"
+                  : catalog?.source === "mock"
+                    ? "Mock mode"
+                    : "ComfyUI unavailable"}
             </div>
-            <p className="mt-1.5 text-[11px] leading-4 text-[var(--foreground)]/35">
-              Local ComfyUI connected
+            <p className="mt-2 text-xs leading-5 text-muted-foreground">
+              {catalog?.connected
+                ? "Models detected from your server"
+                : "Check your runtime in Studio"}
             </p>
           </div>
         </aside>
-
-        {/* ── Main content ─────────────────────────── */}
-        <PageTransition className="space-y-5">
-          <header className="panel-strong rounded-[28px] px-6 py-5">
-            <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-              <div>
-                <motion.h1
-                  initial={{ opacity: 0, x: -12 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  transition={{ duration: 0.4 }}
-                  className="text-3xl font-semibold tracking-[-0.03em] text-[var(--foreground)] md:text-4xl"
-                >
-                  {title}
-                </motion.h1>
-                <motion.p
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  transition={{ delay: 0.15, duration: 0.4 }}
-                  className="mt-2 max-w-xl text-sm leading-6 text-[var(--foreground)]/45"
-                >
-                  {description}
-                </motion.p>
-              </div>
-              {actions && (
-                <motion.div
-                  initial={{ opacity: 0, scale: 0.95 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  transition={{ delay: 0.2, duration: 0.3 }}
-                  className="flex flex-wrap gap-3"
-                >
-                  {actions}
-                </motion.div>
-              )}
+        <div className="min-w-0 flex-1 px-4 py-6 sm:px-8 lg:px-10 lg:py-9 xl:px-12">
+          <header className="mx-auto mb-8 flex max-w-6xl flex-col justify-between gap-4 sm:flex-row sm:items-start">
+            <div>
+              <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">
+                {title}
+              </h1>
+              <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
+                {description}
+              </p>
             </div>
+            {actions && <div className="flex flex-wrap gap-2">{actions}</div>}
           </header>
-
-          {children}
-        </PageTransition>
+          <div className="mx-auto min-w-0 max-w-6xl">{children}</div>
+        </div>
       </div>
     </main>
   );

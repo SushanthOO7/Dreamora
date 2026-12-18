@@ -5,7 +5,7 @@ export type ComfyFile = { filename: string; subfolder: string; type: string };
 export type ComfyHistoryEntry = { status?: { completed?: boolean; status_str?: string; messages?: unknown[] } | string; status_str?: string; outputs?: Record<string, unknown>; mock?: boolean };
 export interface ComfyUIClient {
   readonly mode: "http" | "mock";
-  getObjectInfo(signal?: AbortSignal): Promise<ObjectInfoCatalog>;
+  getObjectInfo(signal?: AbortSignal, refresh?: boolean): Promise<ObjectInfoCatalog>;
   submitWorkflow(dag: ComfyWorkflow): Promise<string>;
   getHistory(promptId: string): Promise<Record<string, ComfyHistoryEntry>>;
   getOutput(file: ComfyFile, range?: string): Promise<Response>;
@@ -52,9 +52,9 @@ export class HttpComfyUIClient implements ComfyUIClient {
     }
     return response;
   }
-  async getObjectInfo(signal?: AbortSignal): Promise<ObjectInfoCatalog> {
+  async getObjectInfo(signal?: AbortSignal, refresh = false): Promise<ObjectInfoCatalog> {
     signal?.throwIfAborted();
-    if (this.catalog && this.catalog.expiresAt > Date.now()) return structuredClone(this.catalog.value);
+    if (!refresh && this.catalog && this.catalog.expiresAt > Date.now()) return structuredClone(this.catalog.value);
     let value: ObjectInfoCatalog;
     try {
       const payload: unknown = await (await this.request("/object_info", { signal })).json();
@@ -98,7 +98,7 @@ export class MockComfyUIClient implements ComfyUIClient {
   readonly mode = "mock" as const;
   private readonly history = new Map<string, ComfyHistoryEntry>();
   private sequence = 0;
-  async getObjectInfo(signal?: AbortSignal): Promise<ObjectInfoCatalog> {
+  async getObjectInfo(signal?: AbortSignal, refresh = false): Promise<ObjectInfoCatalog> {
     const objectInfo = getComfyObjectInfoSnapshot();
     // Mock inventory only; checked-in upstream definitions are never edited.
     const inventory: Array<[string, string, string[]]> = [

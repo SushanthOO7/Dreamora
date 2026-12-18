@@ -14,9 +14,11 @@
     "test": "npm run build -w packages/shared && vitest run && node --import tsx --test apps/api/src/workflow.test.ts",
     "memory:migrate": "npm run memory:migrate -w apps/api",
     "memory:ingest": "npm run memory:ingest -w apps/api",
-    "test:memory:db": "MEMORY_DB_TESTS=1 vitest run apps/api/src/memory.db.spec.ts"
+    "test:memory:db": "MEMORY_DB_TESTS=1 vitest run apps/api/src/memory.db.spec.ts",
+    "test:ui": "playwright test"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "concurrently": "^9.1.2",
     "typescript": "^5.8.3",
     "vitest": "^3.2.7"

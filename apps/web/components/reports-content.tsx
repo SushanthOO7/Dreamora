@@ -81,7 +81,7 @@ export function ReportsContent({
                     key={label}
                     className={`rounded-full px-3 py-1 text-[11px] ${
                       i === 0
-                        ? "bg-[var(--accent)] text-white"
+                        ? "bg-[var(--primary)] text-white"
                         : "border border-[var(--line)] text-[var(--foreground)]/35"
                     }`}
                   >

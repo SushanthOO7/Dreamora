@@ -3,19 +3,48 @@
 import type {
   ProjectSummary,
   PromptPreset,
-  ProviderConfig
+  ProviderConfig,
 } from "@dreamora/shared";
 import { AnimatePresence, motion } from "framer-motion";
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
 import {
   deleteAsset,
-  deriveModelsFromProviders,
   getGenerationStatus,
   listAssets,
   startGeneration,
-  uploadAsset
+  uploadAsset,
 } from "../lib/client-api";
 import type { GenerationOutputRef, StudioAsset } from "../lib/client-api";
+
+import { useModelCatalog } from "../lib/use-model-catalog";
+import { Button } from "./ui/button";
+import { Badge } from "./ui/badge";
+import { Textarea } from "./ui/textarea";
+import { Field, FieldGroup, FieldLabel } from "./ui/field";
+import {
+  Select as UISelect,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "./ui/select";
+import { ToggleGroup, ToggleGroupItem } from "./ui/toggle-group";
+import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
+import {
+  RefreshCw,
+  Sparkles,
+  Download,
+  ImageIcon,
+  LoaderCircle,
+} from "lucide-react";
 
 const imageRatios = ["1:1", "4:5", "3:4", "16:9", "9:16"];
 const videoRatios = ["16:9", "9:16"];
@@ -51,7 +80,10 @@ type StudioAction =
   | { type: "SET_RATIO"; ratio: string }
   | { type: "SET_QUALITY"; quality: (typeof qualityOptions)[number] }
   | { type: "SET_BATCH"; batch: string }
-  | { type: "SET_VIDEO_DURATION"; duration: (typeof videoDurationOptions)[number] }
+  | {
+      type: "SET_VIDEO_DURATION";
+      duration: (typeof videoDurationOptions)[number];
+    }
   | { type: "SET_VIDEO_FPS"; fps: (typeof videoFpsOptions)[number] }
   | { type: "SET_MODEL"; model: string }
   | { type: "SET_PROMPT"; text: string }
@@ -73,7 +105,7 @@ function studioReducer(state: StudioState, action: StudioAction): StudioState {
         promptText:
           action.mode === "image"
             ? "Premium product scene with controlled reflections, sculpted natural light, and a restrained editorial composition."
-            : "Luxury product reveal with a slow forward push, clean highlight motion, and stable premium pacing."
+            : "Luxury product reveal with a slow forward push, clean highlight motion, and stable premium pacing.",
       };
     case "SET_RATIO":
       return { ...state, ratio: action.ratio };
@@ -95,7 +127,7 @@ function studioReducer(state: StudioState, action: StudioAction): StudioState {
         running: true,
         submitError: "",
         runtimeNotice: action.notice,
-        preview: null
+        preview: null,
       };
     case "GENERATION_DONE":
       return { ...state, running: false };
@@ -106,7 +138,7 @@ function studioReducer(state: StudioState, action: StudioAction): StudioState {
     case "PREVIEW_SET":
       return {
         ...state,
-        preview: { jobId: action.jobId, outputs: action.outputs }
+        preview: { jobId: action.jobId, outputs: action.outputs },
       };
     case "PREVIEW_CLEAR":
       return { ...state, preview: null };
@@ -122,42 +154,47 @@ type StudioWorkbenchProps = {
 };
 
 export function StudioWorkbench({
-  providers,
   promptPresets,
-  projects
+  projects,
 }: StudioWorkbenchProps) {
-  const modelGroups = useMemo(
-    () => deriveModelsFromProviders(providers),
-    [providers]
-  );
+  const {
+    catalog,
+    loading: modelsLoading,
+    error: modelsError,
+    refresh: refreshModels,
+  } = useModelCatalog();
   const projectOptions = useMemo(
     () =>
       projects.filter(
         (project): project is ProjectSummary & { id: string } =>
-          typeof project.id === "string" && project.id.trim().length > 0
+          typeof project.id === "string" && project.id.trim().length > 0,
       ),
-    [projects]
+    [projects],
   );
 
   const [state, dispatch] = useReducer(studioReducer, {
     mode: "image",
     ratio: "1:1",
     quality: "High",
-    batch: "4",
+    batch: "1",
     videoDuration: 5,
     videoFps: 24,
-    selectedModel: modelGroups.imageModels[0] ?? "Dreamora FLUX local",
+    selectedModel: "",
     promptText:
       "Premium product scene with controlled reflections, sculpted natural light, and a restrained editorial composition.",
     running: false,
     submitError: "",
     runtimeNotice: "",
-    preview: null
+    preview: null,
   });
 
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(
+    null,
+  );
   const [assets, setAssets] = useState<StudioAsset[]>([]);
-  const [selectedReferenceIds, setSelectedReferenceIds] = useState<string[]>([]);
+  const [selectedReferenceIds, setSelectedReferenceIds] = useState<string[]>(
+    [],
+  );
   const [assetError, setAssetError] = useState("");
   const [uploading, setUploading] = useState(false);
   const [showReferences, setShowReferences] = useState(false);
@@ -174,22 +211,34 @@ export function StudioWorkbench({
   }, []);
 
   const models = useMemo(
-    () => (state.mode === "image" ? modelGroups.imageModels : modelGroups.videoModels),
-    [state.mode, modelGroups]
+    () =>
+      catalog?.models.filter((model) => model.modes.includes(state.mode)) ?? [],
+    [catalog, state.mode],
   );
+  const activeModel =
+    models.find((model) => model.id === state.selectedModel) ??
+    (!state.selectedModel ? models[0] : undefined);
+  useEffect(() => {
+    if (!state.selectedModel && activeModel)
+      dispatch({ type: "SET_MODEL", model: activeModel.id });
+  }, [state.selectedModel, activeModel]);
+  const unavailableModels =
+    catalog?.models.filter((model) => !model.modes.includes(state.mode)) ?? [];
 
   const ratios = state.mode === "image" ? imageRatios : videoRatios;
-  const assetScope: "project" | "global" = selectedProjectId ? "project" : "global";
+  const assetScope: "project" | "global" = selectedProjectId
+    ? "project"
+    : "global";
   const selectedAssets = useMemo(
     () =>
       selectedReferenceIds
         .map((id) => assets.find((asset) => asset.id === id) ?? null)
         .filter((asset): asset is StudioAsset => asset !== null),
-    [assets, selectedReferenceIds]
+    [assets, selectedReferenceIds],
   );
   const selectedPrimaryCount = useMemo(
     () => selectedAssets.filter((asset) => asset.role === "primary").length,
-    [selectedAssets]
+    [selectedAssets],
   );
 
   const refreshAssets = useCallback(
@@ -199,14 +248,16 @@ export function StudioWorkbench({
         if (!mountedRef.current) return;
         setAssets(nextAssets);
         setSelectedReferenceIds((previous) =>
-          previous.filter((id) => nextAssets.some((asset) => asset.id === id)).slice(0, MAX_REFERENCES)
+          previous
+            .filter((id) => nextAssets.some((asset) => asset.id === id))
+            .slice(0, MAX_REFERENCES),
         );
       } catch {
         if (!mountedRef.current) return;
         setAssetError("Could not load reference library.");
       }
     },
-    []
+    [],
   );
 
   useEffect(() => {
@@ -275,10 +326,19 @@ export function StudioWorkbench({
     setSelectedReferenceIds((prev) => [...prev, asset.id]);
   }
 
-  const handleMode = useCallback((nextMode: "image" | "video") => {
-    const nextModels = nextMode === "image" ? modelGroups.imageModels : modelGroups.videoModels;
-    dispatch({ type: "SET_MODE", mode: nextMode, model: nextModels[0] ?? state.selectedModel });
-  }, [modelGroups, state.selectedModel]);
+  const handleMode = useCallback(
+    (nextMode: "image" | "video") => {
+      const nextModel = catalog?.models.find((model) =>
+        model.modes.includes(nextMode),
+      );
+      dispatch({
+        type: "SET_MODE",
+        mode: nextMode,
+        model: nextModel?.id ?? "",
+      });
+    },
+    [catalog],
+  );
 
   function applyPreset(preset: PromptPreset) {
     if (preset.type.toLowerCase().includes("video")) handleMode("video");
@@ -291,7 +351,9 @@ export function StudioWorkbench({
     const maxAttempts = 240;
     while (attempts < maxAttempts && !signal.aborted) {
       attempts += 1;
-      await new Promise((resolve) => { window.setTimeout(resolve, 2500); });
+      await new Promise((resolve) => {
+        window.setTimeout(resolve, 2500);
+      });
       if (signal.aborted || !mountedRef.current) return;
       try {
         const status = await getGenerationStatus(jobId);
@@ -304,24 +366,43 @@ export function StudioWorkbench({
           return;
         }
         if (status.status === "failed") {
-          dispatch({ type: "GENERATION_ERROR", error: status.error ?? "Generation failed." });
+          dispatch({
+            type: "GENERATION_ERROR",
+            error: status.error ?? "Generation failed.",
+          });
           return;
         }
       } catch {
         if (!mountedRef.current) return;
-        dispatch({ type: "GENERATION_ERROR", error: "Could not poll generation status." });
+        dispatch({
+          type: "GENERATION_ERROR",
+          error: "Could not poll generation status.",
+        });
         return;
       }
     }
     if (mountedRef.current && !signal.aborted) {
-      dispatch({ type: "GENERATION_ERROR", error: "Generation timeout reached while polling." });
+      dispatch({
+        type: "GENERATION_ERROR",
+        error: "Generation timeout reached while polling.",
+      });
     }
   }
 
   async function handleGenerate() {
-    if (selectedReferenceIds.length > MAX_REFERENCES) { setAssetError(`Max ${MAX_REFERENCES} references.`); return; }
-    if (selectedAssets.length !== selectedReferenceIds.length) { setAssetError("Some references unavailable."); return; }
-    if (selectedAssets.length > 0 && selectedPrimaryCount !== 1) { setAssetError("Select exactly one primary reference."); return; }
+    if (!activeModel || modelsLoading || !catalog?.connected) return;
+    if (selectedReferenceIds.length > MAX_REFERENCES) {
+      setAssetError(`Max ${MAX_REFERENCES} references.`);
+      return;
+    }
+    if (selectedAssets.length !== selectedReferenceIds.length) {
+      setAssetError("Some references unavailable.");
+      return;
+    }
+    if (selectedAssets.length > 0 && selectedPrimaryCount !== 1) {
+      setAssetError("Select exactly one primary reference.");
+      return;
+    }
     setAssetError("");
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -329,13 +410,17 @@ export function StudioWorkbench({
     dispatch({ type: "START_GENERATE", notice: "" });
     try {
       const started = await startGeneration({
-        mode: state.mode, prompt: state.promptText, model: state.selectedModel,
-        aspectRatio: state.ratio, quality: state.quality,
+        mode: state.mode,
+        prompt: state.promptText,
+        model: activeModel.filename,
+        aspectRatio: state.ratio,
+        quality: state.quality,
         batchSize: state.mode === "image" ? Number(state.batch) : 1,
-        durationSeconds: state.mode === "video" ? state.videoDuration : undefined,
+        durationSeconds:
+          state.mode === "video" ? state.videoDuration : undefined,
         fps: state.mode === "video" ? state.videoFps : undefined,
         projectId: selectedProjectId ?? undefined,
-        referenceAssetIds: selectedReferenceIds
+        referenceAssetIds: selectedReferenceIds,
       });
       if (controller.signal.aborted || !mountedRef.current) return;
       if (started.backend === "simulated") {
@@ -349,135 +434,272 @@ export function StudioWorkbench({
       if (!mountedRef.current) return;
       dispatch({
         type: "GENERATION_ERROR",
-        error: error instanceof Error && error.message ? error.message : "Could not start generation."
+        error:
+          error instanceof Error && error.message
+            ? error.message
+            : "Could not start generation.",
       });
     }
   }
 
-  const canGenerate = !state.running && !!state.selectedModel && state.promptText.trim().length > 0;
+  const canGenerate =
+    !state.running &&
+    !modelsLoading &&
+    !!catalog?.connected &&
+    !!activeModel &&
+    state.promptText.trim().length > 0;
 
   return (
-    <div className="mx-auto w-full max-w-[1100px] space-y-6">
-      {/* ─── Preview ─────────────────────────────── */}
+    <div className="studio-workbench grid min-w-0 items-start gap-6 xl:grid-cols-[minmax(0,1fr)_400px]">
       <PreviewPanel
         preview={state.preview}
         running={state.running}
         onClear={() => dispatch({ type: "PREVIEW_CLEAR" })}
       />
-
-      {/* ─── Prompt + Generate ─────────────────── */}
-      <div className="panel-strong rounded-[28px] p-6">
-        <textarea
-          value={state.promptText}
-          onChange={(e) => dispatch({ type: "SET_PROMPT", text: e.target.value })}
-          placeholder="Describe what you want to create..."
-          className="w-full min-h-[88px] resize-none rounded-[18px] border border-[var(--line)] bg-white/60 px-4 py-3 text-sm leading-6 text-[var(--foreground)]/80 outline-none placeholder:text-[var(--foreground)]/25 transition focus:border-[var(--accent-warm)]/30 focus:bg-white/80"
-        />
-
-        {promptPresets.length > 0 && (
-          <div className="mt-2.5 flex flex-wrap gap-1.5">
-            {promptPresets.slice(0, 3).map((preset) => (
-              <button
-                key={preset.id ?? preset.title}
-                onClick={() => applyPreset(preset)}
-                className="rounded-full border border-[var(--line)] bg-white/50 px-2.5 py-0.5 text-[11px] text-[var(--foreground)]/50 transition hover:bg-white/80 hover:text-[var(--foreground)]"
-              >
-                {preset.title}
-              </button>
-            ))}
+      <section
+        className="studio-composer rounded-2xl border bg-card p-5 sm:p-7"
+        aria-label="Generation controls"
+      >
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
+          <ToggleGroup
+            type="single"
+            value={state.mode}
+            onValueChange={(value) => {
+              if (value) handleMode(value as "image" | "video");
+            }}
+            variant="outline"
+            disabled={state.running}
+            aria-label="Generation mode"
+          >
+            <ToggleGroupItem value="image">Image</ToggleGroupItem>
+            <ToggleGroupItem value="video">Video</ToggleGroupItem>
+          </ToggleGroup>
+          <div className="flex items-center gap-2">
+            <Badge variant="outline">
+              {modelsLoading
+                ? "Checking ComfyUI"
+                : catalog?.connected
+                  ? "ComfyUI connected"
+                  : catalog?.source === "mock"
+                    ? "Mock mode"
+                    : "ComfyUI unavailable"}
+            </Badge>
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={() => void refreshModels()}
+              disabled={modelsLoading || state.running}
+              aria-label="Refresh installed models"
+            >
+              <RefreshCw className={modelsLoading ? "animate-spin" : ""} />
+            </Button>
           </div>
-        )}
-
-        {/* Controls row */}
-        <div className="mt-4 flex flex-wrap items-center gap-2">
-          {/* Mode toggle */}
-          <div className="flex rounded-full border border-[var(--line)] bg-white/40 p-0.5">
-            {(["image", "video"] as const).map((m) => (
-              <button
-                key={m}
-                onClick={() => handleMode(m)}
-                className={`rounded-full px-3 py-1 text-xs font-medium transition ${
-                  state.mode === m
-                    ? "bg-[var(--accent)] text-white shadow-sm"
-                    : "text-[var(--foreground)]/50 hover:text-[var(--foreground)]"
-                }`}
-              >
-                {m === "image" ? "Image" : "Video"}
-              </button>
-            ))}
-          </div>
-
-          <Select
-            value={state.selectedModel}
-            onChange={(v) => dispatch({ type: "SET_MODEL", model: v })}
-            options={models.map((m) => ({ value: m, label: m }))}
-          />
-          <Select
-            value={state.ratio}
-            onChange={(v) => dispatch({ type: "SET_RATIO", ratio: v })}
-            options={ratios.map((r) => ({ value: r, label: r }))}
-          />
-          <Select
-            value={state.quality}
-            onChange={(v) => dispatch({ type: "SET_QUALITY", quality: v as (typeof qualityOptions)[number] })}
-            options={qualityOptions.map((q) => ({ value: q, label: q }))}
-          />
-
-          {state.mode === "image" && (
-            <Select
-              value={state.batch}
-              onChange={(v) => dispatch({ type: "SET_BATCH", batch: v })}
-              options={batchOptions.map((b) => ({ value: b, label: `${b}×` }))}
+        </div>
+        <FieldGroup>
+          <Field>
+            <FieldLabel htmlFor="generation-prompt">
+              Describe your image{state.mode === "video" ? " or video" : ""}
+            </FieldLabel>
+            <Textarea
+              id="generation-prompt"
+              value={state.promptText}
+              onChange={(e) =>
+                dispatch({ type: "SET_PROMPT", text: e.target.value })
+              }
+              placeholder="Describe the subject, setting, lighting, and style…"
+              className="min-h-32 resize-y"
+              disabled={state.running}
             />
+          </Field>
+          {promptPresets.length > 0 && (
+            <div className="flex flex-wrap gap-2" aria-label="Prompt presets">
+              {promptPresets.slice(0, 3).map((preset) => (
+                <Button
+                  key={preset.id ?? preset.title}
+                  variant="outline"
+                  size="sm"
+                  disabled={state.running}
+                  onClick={() => applyPreset(preset)}
+                >
+                  {preset.title}
+                </Button>
+              ))}
+            </div>
           )}
-
-          {state.mode === "video" && (
-            <>
+          <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+            <div className="min-w-0 sm:col-span-2">
               <Select
-                value={String(state.videoDuration)}
-                onChange={(v) => dispatch({ type: "SET_VIDEO_DURATION", duration: Number(v) as (typeof videoDurationOptions)[number] })}
-                options={videoDurationOptions.map((d) => ({ value: String(d), label: `${d}s` }))}
-                title="Clip length. 15s @ 60fps is very heavy."
+                label="Model"
+                value={activeModel?.id ?? ""}
+                onChange={(model) => dispatch({ type: "SET_MODEL", model })}
+                disabled={state.running || modelsLoading || !models.length}
+                placeholder={
+                  modelsLoading
+                    ? "Discovering models…"
+                    : "No compatible model installed"
+                }
+                options={[
+                  ...models.map((model) => ({
+                    value: model.id,
+                    label: model.filename,
+                  })),
+                  ...unavailableModels.map((model) => ({
+                    value: model.id,
+                    label: `${model.filename} — needs matching workflow`,
+                    disabled: true,
+                  })),
+                ]}
               />
+            </div>
+            <Select
+              label="Aspect ratio"
+              value={state.ratio}
+              onChange={(ratio) => dispatch({ type: "SET_RATIO", ratio })}
+              options={ratios.map((value) => ({ value, label: value }))}
+              disabled={state.running}
+            />
+            <Select
+              label="Quality"
+              value={state.quality}
+              onChange={(quality) =>
+                dispatch({
+                  type: "SET_QUALITY",
+                  quality: quality as StudioState["quality"],
+                })
+              }
+              options={qualityOptions.map((value) => ({ value, label: value }))}
+              disabled={state.running}
+            />
+            {state.mode === "image" ? (
               <Select
-                value={String(state.videoFps)}
-                onChange={(v) => dispatch({ type: "SET_VIDEO_FPS", fps: Number(v) as (typeof videoFpsOptions)[number] })}
-                options={videoFpsOptions.map((f) => ({ value: String(f), label: `${f} fps` }))}
-                title="Playback rate. Wan 2.2 is trained near 16–24 fps."
+                label="Images"
+                value={state.batch}
+                onChange={(batch) => dispatch({ type: "SET_BATCH", batch })}
+                options={batchOptions.map((value) => ({
+                  value,
+                  label: `${value} image${value === "1" ? "" : "s"}`,
+                }))}
+                disabled={state.running}
               />
-            </>
+            ) : (
+              <>
+                <Select
+                  label="Duration"
+                  value={String(state.videoDuration)}
+                  onChange={(value) =>
+                    dispatch({
+                      type: "SET_VIDEO_DURATION",
+                      duration: Number(value) as StudioState["videoDuration"],
+                    })
+                  }
+                  options={videoDurationOptions.map((value) => ({
+                    value: String(value),
+                    label: `${value} seconds`,
+                  }))}
+                  disabled={state.running}
+                />
+                <Select
+                  label="Frame rate"
+                  value={String(state.videoFps)}
+                  onChange={(value) =>
+                    dispatch({
+                      type: "SET_VIDEO_FPS",
+                      fps: Number(value) as StudioState["videoFps"],
+                    })
+                  }
+                  options={videoFpsOptions.map((value) => ({
+                    value: String(value),
+                    label: `${value} fps`,
+                  }))}
+                  disabled={state.running}
+                />
+              </>
+            )}
+          </div>
+        </FieldGroup>
+        {!modelsLoading &&
+          (!catalog?.connected || !models.length || modelsError) && (
+            <Alert className="mt-5">
+              <AlertTitle>
+                {catalog?.source === "mock"
+                  ? "Real generation is switched off"
+                  : !catalog?.connected
+                    ? "Could not detect installed models"
+                    : "No compatible model for this workflow"}
+              </AlertTitle>
+              <AlertDescription>
+                {modelsError ||
+                  (catalog?.source === "mock"
+                    ? "Set COMFYUI_MODE=http on the API and restart it, then refresh models."
+                    : !catalog?.connected
+                      ? "Check that ComfyUI is running and COMFYUI_URL points to it, then refresh."
+                      : "Install a model supported by the configured workflow. Separate diffusion models also need their matching workflow and default model configuration.")}
+              </AlertDescription>
+            </Alert>
           )}
-
-          <button
+        {!modelsLoading &&
+          state.selectedModel &&
+          !activeModel &&
+          models.length > 0 && (
+            <Alert className="mt-4">
+              <AlertTitle>Choose an available model</AlertTitle>
+              <AlertDescription>
+                The previously selected model is no longer available. Choose a
+                model before generating.
+              </AlertDescription>
+            </Alert>
+          )}
+        {unavailableModels.length > 0 && (
+          <p className="mt-4 text-sm text-muted-foreground">
+            {unavailableModels.length} other installed model
+            {unavailableModels.length > 1 ? "s need" : " needs"} a matching
+            workflow for this mode.
+          </p>
+        )}
+        <div className="mt-6 flex flex-col gap-4 border-t pt-5 sm:flex-row sm:items-center sm:justify-between xl:flex-col xl:items-stretch">
+          <p className="min-w-0 text-sm text-muted-foreground">
+            {state.running
+              ? "Rendering on ComfyUI. Your preview will appear when ready."
+              : "Start with one image. Refine your prompt, then explore."}
+          </p>
+          <Button
             onClick={handleGenerate}
             disabled={!canGenerate}
-            className="ml-auto rounded-full bg-[var(--accent)] px-5 py-2 text-xs font-semibold text-white shadow-sm transition hover:opacity-90 disabled:opacity-50"
+            size="lg"
+            className="shrink-0"
           >
-            {state.running ? "Generating..." : "Generate"}
-          </button>
+            {state.running ? (
+              <LoaderCircle className="animate-spin" />
+            ) : (
+              <Sparkles />
+            )}
+            {state.running ? "Generating…" : `Generate ${state.mode}`}
+          </Button>
         </div>
-
         {(state.submitError || state.runtimeNotice) && (
-          <div className="mt-3 space-y-1">
-            {state.submitError && <p className="text-xs text-[var(--danger)]">{state.submitError}</p>}
-            {state.runtimeNotice && <p className="text-xs text-[var(--foreground)]/55">{state.runtimeNotice}</p>}
-          </div>
+          <Alert
+            className="mt-4"
+            variant={state.submitError ? "destructive" : "default"}
+          >
+            <AlertDescription>
+              {state.submitError || state.runtimeNotice}
+            </AlertDescription>
+          </Alert>
         )}
-      </div>
+      </section>
 
       {/* ─── Reference library (collapsible) ─── */}
-      <div>
-        <div className="panel rounded-[24px] p-5">
+      <div className="xl:col-span-2">
+        <div className="rounded-2xl border bg-card p-5 sm:p-6">
           <button
             type="button"
             onClick={() => setShowReferences((prev) => !prev)}
             className="flex w-full items-center justify-between"
           >
-            <p className="text-xs uppercase tracking-wider text-[var(--foreground)]/35">
-              References
-            </p>
-            <span className="text-[11px] text-[var(--foreground)]/30">
-              {selectedReferenceIds.length}/{MAX_REFERENCES} · {showReferences ? "hide" : "show"}
+            <p className="text-sm font-medium text-foreground">References</p>
+            <span className="text-xs text-muted-foreground">
+              {selectedReferenceIds.length}/{MAX_REFERENCES} ·{" "}
+              {showReferences ? "hide" : "show"}
             </span>
           </button>
 
@@ -490,13 +712,22 @@ export function StudioWorkbench({
                     onChange={handleProjectScopeChange}
                     options={[
                       { value: "__global__", label: "Global" },
-                      ...projectOptions.map((p) => ({ value: p.id, label: p.name }))
+                      ...projectOptions.map((p) => ({
+                        value: p.id,
+                        label: p.name,
+                      })),
                     ]}
                   />
                 )}
-                <label className="ml-auto cursor-pointer rounded-full bg-[var(--accent)] px-3 py-1 text-[11px] font-medium text-white shadow-sm transition hover:opacity-90">
+                <label className="ml-auto cursor-pointer rounded-full bg-[var(--primary)] px-3 py-1 text-[11px] font-medium text-white shadow-sm transition hover:opacity-90">
                   {uploading ? "..." : "Upload"}
-                  <input type="file" accept="image/*" disabled={uploading} onChange={handleUploadFile} className="hidden" />
+                  <input
+                    type="file"
+                    accept="image/*"
+                    disabled={uploading}
+                    onChange={handleUploadFile}
+                    className="hidden"
+                  />
                 </label>
               </div>
 
@@ -538,7 +769,9 @@ export function StudioWorkbench({
                   })}
                 </div>
               )}
-              {assetError && <p className="text-[11px] text-[var(--danger)]">{assetError}</p>}
+              {assetError && (
+                <p className="text-[11px] text-[var(--danger)]">{assetError}</p>
+              )}
             </div>
           )}
         </div>
@@ -552,16 +785,16 @@ export function StudioWorkbench({
 function PreviewPanel({
   preview,
   running,
-  onClear
+  onClear,
 }: {
   preview: PreviewState;
   running: boolean;
   onClear: () => void;
 }) {
   return (
-    <div className="panel-strong rounded-[28px] p-5">
+    <div className="overflow-hidden rounded-2xl border bg-card p-4 sm:p-6">
       <div className="mb-3 flex items-center justify-between">
-        <p className="text-xs uppercase tracking-wider text-[var(--foreground)]/35">Preview</p>
+        <p className="text-sm font-medium text-foreground">Preview</p>
         {preview && (
           <button
             onClick={onClear}
@@ -581,11 +814,29 @@ function PreviewPanel({
             exit={{ opacity: 0 }}
             transition={{ duration: 0.3 }}
             className={`grid gap-3 ${
-              preview.outputs.length > 1 ? "grid-cols-2 md:grid-cols-3" : "grid-cols-1"
+              preview.outputs.length > 1
+                ? "grid-cols-2 md:grid-cols-3"
+                : "grid-cols-1"
             }`}
           >
             {preview.outputs.map((output) => (
-              <PreviewItem key={output.url} output={output} />
+              <figure key={output.url} className="flex min-w-0 flex-col gap-3">
+                <PreviewItem output={output} />
+                <figcaption className="flex min-w-0 items-center justify-between gap-3">
+                  <span className="truncate text-xs text-muted-foreground">
+                    {output.filename}
+                  </span>
+                  <Button variant="outline" size="sm" asChild>
+                    <a
+                      href={`${API_BASE_URL}${output.url}`}
+                      download={output.filename}
+                    >
+                      <Download />
+                      Download
+                    </a>
+                  </Button>
+                </figcaption>
+              </figure>
             ))}
           </motion.div>
         ) : (
@@ -594,7 +845,7 @@ function PreviewPanel({
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            className="flex aspect-[16/9] items-center justify-center rounded-[20px] border border-dashed border-[var(--line)] bg-white/30"
+            className="flex w-full min-w-0 min-h-64 items-center justify-center rounded-xl bg-muted/50 sm:aspect-[16/9] xl:aspect-auto xl:min-h-[520px]"
           >
             {running ? (
               <div className="flex flex-col items-center gap-3">
@@ -603,11 +854,11 @@ function PreviewPanel({
                   animate={{ scale: [1, 1.6, 1], opacity: [1, 0.4, 1] }}
                   transition={{ repeat: Infinity, duration: 1.2 }}
                 />
-                <p className="text-xs text-[var(--foreground)]/40">Generating...</p>
+                <p className="text-sm text-muted-foreground">Generating…</p>
               </div>
             ) : (
-              <p className="text-xs text-[var(--foreground)]/35">
-                Your generated output will appear here
+              <p className="max-w-sm px-6 text-center text-sm leading-6 text-muted-foreground">
+                Describe something worth creating. Your output will appear here.
               </p>
             )}
           </motion.div>
@@ -645,39 +896,44 @@ function Select({
   value,
   onChange,
   options,
-  title
+  title,
+  label,
+  disabled,
+  placeholder,
 }: {
   value: string;
   onChange: (value: string) => void;
-  options: Array<{ value: string; label: string }>;
+  options: Array<{ value: string; label: string; disabled?: boolean }>;
   title?: string;
+  label?: string;
+  disabled?: boolean;
+  placeholder?: string;
 }) {
   return (
-    <div className="relative">
-      <select
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        title={title}
-        className="appearance-none rounded-full border border-[var(--line)] bg-white/60 pl-3 pr-7 py-1.5 text-xs font-medium text-[var(--foreground)]/70 outline-none transition hover:bg-white/80 focus:border-[var(--accent-warm)]/40 focus:ring-1 focus:ring-[var(--accent-warm)]/20 cursor-pointer"
-      >
-        {options.map((o) => (
-          <option key={o.value} value={o.value}>
-            {o.label}
-          </option>
-        ))}
-      </select>
-      <svg
-        className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3 w-3 text-[var(--foreground)]/30"
-        viewBox="0 0 12 12"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      >
-        <path d="M3 5l3 3 3-3" />
-      </svg>
-    </div>
+    <Field className="min-w-0 gap-2">
+      {label && <FieldLabel>{label}</FieldLabel>}
+      <UISelect value={value} onValueChange={onChange} disabled={disabled}>
+        <SelectTrigger
+          className="w-full min-w-0"
+          title={title}
+          aria-label={label ?? title ?? "Project scope"}
+        >
+          <SelectValue placeholder={placeholder} />
+        </SelectTrigger>
+        <SelectContent position="popper" className="max-w-[calc(100vw-2rem)]">
+          <SelectGroup>
+            {options.map((option) => (
+              <SelectItem
+                key={option.value}
+                value={option.value}
+                disabled={option.disabled}
+              >
+                {option.label}
+              </SelectItem>
+            ))}
+          </SelectGroup>
+        </SelectContent>
+      </UISelect>
+    </Field>
   );
 }
-

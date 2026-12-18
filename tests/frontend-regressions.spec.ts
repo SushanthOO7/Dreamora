@@ -17,6 +17,7 @@ vi.mock("react", async importOriginal => {
     useTransition: () => [false, (fn: () => Promise<unknown>) => { harness.tasks.push(fn()); }]
   };
 });
+vi.mock("../apps/web/lib/use-model-catalog", () => ({ useModelCatalog: () => ({catalog:{connected:true,source:"live",models:[{id:"local",filename:"local.safetensors",modes:["image"]},{id:"video",filename:"video.safetensors",modes:["video"]}]},loading:false,error:"",refresh:vi.fn()}) }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: harness.refresh }) }));
 vi.mock("framer-motion", () => ({ motion: new Proxy({}, { get: () => "div" }), AnimatePresence: "div" }));
 vi.mock("../apps/web/lib/client-api", () => ({
@@ -51,7 +52,7 @@ it("polls and completes after Strict Mode effect cleanup and setup", async () =>
     const cleanup = harness.effects[0]();
     if (typeof cleanup === "function") cleanup();
     harness.effects[0]();
-    const button = find(tree, n => n.type === "button" && n.props.onClick?.name === "handleGenerate");
+    const button = find(tree, n => n.props.onClick?.name === "handleGenerate");
     const task = button.props.onClick();
     await vi.advanceTimersByTimeAsync(2500);
     await task;
@@ -62,7 +63,7 @@ it("polls and completes after Strict Mode effect cleanup and setup", async () =>
 it("preserves the selected prompt preset text", () => {
   const preset = { id: "preset", title: "My preset", summary: "A specific scene", type: "Still image", engine: "local", tags: [] };
   const tree = StudioWorkbench({ providers: [], projects: [], promptPresets: [preset] });
-  find(tree, n => n.type === "button" && n.props.children === preset.title).props.onClick();
+  find(tree, n => n.props.children === preset.title).props.onClick();
   expect(harness.state.promptText).toBe(preset.summary);
 });
 for (const [name, component] of [["project", CreateProjectForm], ["prompt", CreatePromptForm], ["provider", () => ProviderActions({ providers: [] })]] as const) {
