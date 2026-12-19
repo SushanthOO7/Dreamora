@@ -17,7 +17,7 @@ vi.mock("react", async importOriginal => {
     useTransition: () => [false, (fn: () => Promise<unknown>) => { harness.tasks.push(fn()); }]
   };
 });
-vi.mock("../apps/web/lib/use-model-catalog", () => ({ useModelCatalog: () => ({catalog:{connected:true,source:"live",models:[{id:"local",filename:"local.safetensors",modes:["image"]},{id:"video",filename:"video.safetensors",modes:["video"]}]},loading:false,error:"",refresh:vi.fn()}) }));
+vi.mock("../apps/web/lib/use-model-catalog", () => ({ useModelCatalog: () => ({catalog:{connected:true,source:"live",workflows:[{id:"sdxl",label:"SDXL / Juggernaut",mode:"image",available:true,modelIds:["local"]},{id:"wan22",label:"Wan 2.2 5B",mode:"video",available:true,modelIds:["video"]}],models:[{id:"local",filename:"local.safetensors",modes:["image"]},{id:"video",filename:"video.safetensors",modes:["video"]}]},loading:false,error:"",refresh:vi.fn()}) }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: harness.refresh }) }));
 vi.mock("framer-motion", () => ({ motion: new Proxy({}, { get: () => "div" }), AnimatePresence: "div" }));
 vi.mock("../apps/web/lib/client-api", () => ({

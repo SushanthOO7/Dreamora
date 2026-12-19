@@ -197,6 +197,7 @@ export async function updateRunStatus(
 }
 
 export type StartGenerationRequest = {
+  workflowId?: string;
   mode: "image" | "video";
   prompt: string;
   model: string;
@@ -467,7 +468,8 @@ export type InstalledModelCatalog = {
   source: "live" | "snapshot" | "mock";
   connected: boolean;
   warning: string | null;
-  models: Array<{ id: string; filename: string; loader: string; modes: Array<"image" | "video">; reason: string | null }>;
+  workflows: Array<{ id: string; label: string; mode: "image" | "video"; available: boolean; reason: string | null; modelIds: string[] }>;
+  models: Array<{ id: string; filename: string; loader: string; modes: Array<"image" | "video">; workflowIds: string[]; reason: string | null }>;
 };
 export async function getInstalledModels(signal?: AbortSignal): Promise<InstalledModelCatalog> {
   const response = await fetch(`${API_URL}/api/models/installed`, { cache: "no-store", signal });

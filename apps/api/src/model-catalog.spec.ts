@@ -1,61 +1,55 @@
 import { expect, it } from "vitest";
-import { buildModelCatalog } from "./model-catalog.js";
-const catalog: any = {
-  objectInfo: {
-    CheckpointLoaderSimple: {
-      input: {
-        required: {
-          ckpt_name: [["juggernaut.safetensors", "other.safetensors"]],
-        },
-      },
-      output: [],
-    },
-    UNETLoader: {
-      input: {
-        required: { unet_name: [["z_image.safetensors", "wan.safetensors"]] },
-      },
-      output: [],
-    },
-  },
-  source: "live",
-};
-const image = {
-  "1": {
-    class_type: "CheckpointLoaderSimple",
-    inputs: { ckpt_name: "__MODEL__" },
-  },
-};
-const video = {
-  "1": { class_type: "UNETLoader", inputs: { unet_name: "__MODEL__" } },
-};
-it("returns exact live filenames and distinguishes configured workflow compatibility", () => {
+import { buildModelCatalog, readConfiguredWorkflows } from "./model-catalog.js";
+import { zimageTestCatalog } from "./fixtures/zimage-test-catalog.js";
+it("discovers workflow-specific models without environment defaults", async () => {
   const result = buildModelCatalog(
-    catalog,
-    { image, video },
-    { image: "juggernaut.safetensors", video: "wan.safetensors" },
+    { source: "live", objectInfo: zimageTestCatalog() },
+    await readConfiguredWorkflows(),
   );
+  expect(result.workflows.find((w) => w.id === "z-image-turbo")).toMatchObject({
+    available: true,
+  });
   expect(
-    result.models.find((m) => m.filename === "juggernaut.safetensors")?.modes,
-  ).toContain("image");
+    result.models.find((m) => m.filename === "z_image_turbo_bf16.safetensors")
+      ?.workflowIds,
+  ).toEqual(["z-image-turbo"]);
   expect(
-    result.models.find((m) => m.filename === "wan.safetensors")?.modes,
-  ).toContain("video");
-  expect(
-    result.models.find((m) => m.filename === "z_image.safetensors")?.modes,
-  ).toEqual([]);
+    result.models.find((m) => m.filename === "Juggernaut-XI.safetensors")
+      ?.workflowIds,
+  ).toContain("sdxl");
 });
 it.each(["snapshot", "mock"] as const)(
   "never advertises %s fixtures as installed",
-  (source) => {
-    expect(
-      buildModelCatalog({ ...catalog, source }, { image, video }, {}).models,
-    ).toEqual([]);
+  async (source) => {
+    const result = buildModelCatalog(
+      { source, objectInfo: zimageTestCatalog() },
+      await readConfiguredWorkflows(),
+    );
+    expect(result.models).toEqual([]);
+    expect(result.workflows.every((w) => !w.available)).toBe(true);
   },
 );
-it("does not enable models when workflow metadata is unavailable", () => {
+it("identifies a missing encoder and prevents selection", async () => {
+  const objectInfo = zimageTestCatalog();
+  objectInfo.CLIPLoader.input.required!.clip_name[0] = [];
+  const result = buildModelCatalog(
+    { source: "live", objectInfo },
+    await readConfiguredWorkflows(),
+  );
+  expect(result.workflows.find((w) => w.id === "z-image-turbo")).toMatchObject({
+    available: false,
+    reason: expect.stringContaining("qwen_3_4b"),
+  });
   expect(
-    buildModelCatalog(catalog, {}, {}).models.every(
-      (m) => m.modes.length === 0,
-    ),
+    result.models.find((m) => m.filename === "z_image_turbo_bf16.safetensors")
+      ?.workflowIds,
+  ).toEqual([]);
+});
+it("rejects missing templates", () => {
+  expect(
+    buildModelCatalog(
+      { source: "live", objectInfo: zimageTestCatalog() },
+      {},
+    ).workflows.every((w) => !w.available),
   ).toBe(true);
 });

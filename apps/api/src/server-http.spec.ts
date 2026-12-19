@@ -1,3 +1,4 @@
+import { zimageTestCatalog } from "./fixtures/zimage-test-catalog.js";
 import { beforeAll, afterAll, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer, type Server } from "node:http";
@@ -12,7 +13,7 @@ let child: ChildProcess, server: Server, root: string, base: string, rejectPromp
 beforeAll(async () => {
   server = createServer((req,res) => {
     if (req.url === "/object_info") {
-      const info = getComfyObjectInfoSnapshot();
+      const info = zimageTestCatalog();
       (info.CheckpointLoaderSimple.input.required!.ckpt_name[0] as string[]).push("flux/portrait.ckpt");
       return res.end(JSON.stringify(info));
     }
@@ -45,11 +46,27 @@ it("discovers installed checkpoints from live metadata without friendly-name sub
  expect(response.status).toBe(200);
  const catalog=await response.json();
  expect(catalog).toMatchObject({source:"live",connected:true});
- expect(catalog.models).toEqual(expect.arrayContaining([expect.objectContaining({filename:"put_checkpoints.safetensors",modes:expect.arrayContaining(["image"])})]));
+ expect(catalog.models).toEqual(expect.arrayContaining([expect.objectContaining({filename:"Juggernaut-XI.safetensors",modes:expect.arrayContaining(["image"])})]));
 });
 
 it("preserves discovered checkpoint subpaths with legacy alias words",async()=>{
  rejectPrompt=false;
  const response=await fetch(base+"/api/generation/start",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({mode:"image",prompt:"portrait",model:"flux/portrait.ckpt",quality:"Standard",aspectRatio:"1:1"})});
  expect(response.status).toBe(200);
+});
+
+it("executes the explicitly selected Z-Image workflow with preset sampling",async()=>{
+ rejectPrompt=false;
+ const response=await fetch(base+"/api/generation/start",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({workflowId:"z-image-turbo",mode:"image",prompt:"a realistic portrait",model:"z_image_turbo_bf16.safetensors",quality:"Ultra",aspectRatio:"1:1"})});
+ const result=await response.json();
+ expect(response.status,JSON.stringify(result)).toBe(200);
+ expect(result.dag["3"].inputs).toMatchObject({steps:8,cfg:1});
+ expect(result.dag["28"].inputs.unet_name).toBe("z_image_turbo_bf16.safetensors");
+ expect(result.workflowPath).toContain("comfy-zimage-template.json");
+});
+it("rejects a mismatched or unknown workflow before submission",async()=>{
+ for(const workflowId of ["../../file", "wan22", "sdxl"]) {
+  const response=await fetch(base+"/api/generation/start",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({workflowId,mode:"image",prompt:"portrait",model:"z_image_turbo_bf16.safetensors",quality:"High",aspectRatio:"1:1"})});
+  expect(response.status).toBe(400);
+ }
 });

@@ -1,13 +1,13 @@
+import { workflowPath, getWorkflowPreset } from "./workflows.js";
 import { getPromptMemory, memoryContext, type PromptMemoryService, type MemoryResult } from "./memory.js";
-import { fileURLToPath } from "node:url";
 import type { ComfyWorkflow } from "@dreamora/shared";
 import { getComfyUIClient, ComfyUIHttpError, type ComfyUIClient, type ObjectInfoCatalog } from "./comfy-client.js";
 import { repairComfyWorkflow, requireValidatedDag, type WorkflowRepairResult, type WorkflowLLM } from "./workflow-repair.js";
 import { getWorkflowLLM } from "./workflow-llm.js";
 import { readFile } from "node:fs/promises";
-import path from "node:path";
 
 export type GenerationRequest = {
+  workflowId?: string;
   projectId?: string | null;
   mode: "image" | "video";
   prompt: string;
@@ -121,7 +121,7 @@ function ratioToResolution(ratio: string, mode: "image" | "video"): { width: num
   const presetsImage: Record<string, { width: number; height: number }> = {
     "1:1": { width: 1024, height: 1024 },
     "4:5": { width: 896, height: 1120 },
-    "3:4": { width: 896, height: 1194 },
+    "3:4": { width: 864, height: 1152 },
     "16:9": { width: 1280, height: 720 },
     "9:16": { width: 720, height: 1280 }
   };
@@ -145,24 +145,8 @@ function qualityToSteps(quality: "Standard" | "High" | "Ultra"): number {
   return 20;
 }
 
-export function resolveWorkflowPath(mode: "image" | "video"): string | null {
-  const configured =
-    mode === "image"
-      ? process.env.COMFY_IMAGE_WORKFLOW_PATH ?? process.env.COMFY_WORKFLOW_PATH
-      : process.env.COMFY_VIDEO_WORKFLOW_PATH ?? process.env.COMFY_WORKFLOW_PATH;
-  if (!configured) {
-    return fileURLToPath(new URL(`../workflows/${mode === "image" ? "comfy-template.json" : "comfy-video-template.json"}`, import.meta.url));
-  }
-
-  if (path.isAbsolute(configured)) {
-    return configured;
-  }
-
-  const cwd = process.cwd();
-  if (path.basename(cwd) === "api") {
-    return path.join(cwd, configured);
-  }
-  return path.join(cwd, "apps", "api", configured);
+export function resolveWorkflowPath(mode: "image" | "video", workflowId?: string): string {
+  return workflowPath(mode, workflowId);
 }
 
 async function loadWorkflow(filePath: string): Promise<string> {
@@ -324,7 +308,7 @@ function applyWorkflowTokens(
   runId: string
 ): string {
   const { width, height } = ratioToResolution(request.aspectRatio, request.mode);
-  const steps = qualityToSteps(request.quality);
+  const steps = getWorkflowPreset(request.mode, request.workflowId).id === "z-image-turbo" ? 8 : qualityToSteps(request.quality);
   const batch = request.mode === "image" ? request.batchSize ?? 1 : 1;
   const seed = randomSeed();
   const videoFps = clampVideoFps(request.fps);
@@ -365,8 +349,8 @@ function applyWorkflowTokens(
     .replaceAll("\"__SEED__\"", String(seed))
     .replaceAll("\"__LENGTH__\"", String(videoLength))
     .replaceAll("\"__FPS__\"", String(videoFps))
-    .replaceAll("__PROMPT__", safePrompt)
-    .replaceAll("__MODEL__", request.model)
+    .replaceAll("__PROMPT__", () => safePrompt)
+    .replaceAll("__MODEL__", () => escapeJsonString(request.model))
     .replaceAll("__WIDTH__", String(width))
     .replaceAll("__HEIGHT__", String(height))
     .replaceAll("__STEPS__", String(steps))
@@ -400,7 +384,7 @@ export async function planComfyWorkflow(
 ): Promise<ValidatedWorkflowPlan> {
   dependencies.signal?.throwIfAborted();
   const client = dependencies.client ?? getComfyUIClient();
-  const workflowPath = resolveWorkflowPath(request.mode)!;
+  const workflowPath = resolveWorkflowPath(request.mode, request.workflowId)!;
   const provided = Object.hasOwn(request, "dag");
   let draft: unknown;
   if (provided) {
@@ -415,7 +399,7 @@ export async function planComfyWorkflow(
   const llm = dependencies.llm ?? getWorkflowLLM(request.prompt);
   let planningSource: ValidatedWorkflowPlan["planningSource"] = provided ? "provided" : "template";
   let planningError: string | undefined;
-  if (!provided && llm?.generate) {
+  if (!provided && !request.workflowId && llm?.generate) {
     planningSource = "llm";
     try { draft = await llm.generate({ prompt: request.prompt + memoryContext(memory), template: draft, objectInfo: catalog.objectInfo, signal: dependencies.signal }); }
     catch (error) { draft = null; planningError = error instanceof Error ? error.message : "Initial planning failed"; }
@@ -442,7 +426,7 @@ async function submitToComfy(request: GenerationRequest, runId: string): Promise
   let promptId: string;
   try { promptId = await client.submitWorkflow(dag); }
   catch (error) { throw new ComfySubmissionFailure(plan, error); }
-  return { promptId, workflowPath: resolveWorkflowPath(request.mode)!, plan, runtimeMode: client.mode };
+  return { promptId, workflowPath: resolveWorkflowPath(request.mode, request.workflowId)!, plan, runtimeMode: client.mode };
 }
 
 async function fetchComfyHistory(promptId: string): Promise<ComfyHistoryResult> {

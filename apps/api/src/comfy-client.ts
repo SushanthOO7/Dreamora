@@ -102,8 +102,8 @@ export class MockComfyUIClient implements ComfyUIClient {
     const objectInfo = getComfyObjectInfoSnapshot();
     // Mock inventory only; checked-in upstream definitions are never edited.
     const inventory: Array<[string, string, string[]]> = [
-      ["CheckpointLoaderSimple", "ckpt_name", [process.env.DEFAULT_IMAGE_MODEL ?? "sd_xl_base_1.0.safetensors"]],
-      ["UNETLoader", "unet_name", [process.env.DEFAULT_VIDEO_MODEL ?? "wan2.2_ti2v_5B_fp16.safetensors"]],
+      ["CheckpointLoaderSimple", "ckpt_name", ["sd_xl_base_1.0.safetensors"]],
+      ["UNETLoader", "unet_name", ["wan2.2_ti2v_5B_fp16.safetensors"]],
       ["CLIPLoader", "clip_name", [process.env.COMFY_VIDEO_CLIP_NAME ?? "umt5_xxl_fp8_e4m3fn_scaled.safetensors"]]
     ];
     for (const [node, field, models] of inventory) {

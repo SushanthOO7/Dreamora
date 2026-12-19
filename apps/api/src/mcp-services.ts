@@ -16,7 +16,7 @@ export function createDreamoraMcpServices(options:{client?:ComfyUIClient;llm?:Wo
     searchMemory,
     async planWorkflow(input:PlanInput,signal?:AbortSignal){
       const prompt=[input.intent,input.style?`Style: ${input.style}`:"",...input.policyConstraints.map(c=>`Policy constraint: ${c}`)].filter(Boolean).join("\n");
-      const imageModel=process.env.DEFAULT_IMAGE_MODEL??"sd_xl_base_1.0.safetensors",videoModel=process.env.DEFAULT_VIDEO_MODEL??"wan2.2_ti2v_5B_fp16.safetensors";
+      const imageModel="sd_xl_base_1.0.safetensors",videoModel="wan2.2_ti2v_5B_fp16.safetensors";
       const history=readStore().runs.filter(r=>r.status==="Completed"&&r.backend==="comfy");
       const result=await createValidatedPlan(prompt,input.mode,history,{imageModel,videoModel},{client,projectId:input.projectId,memory:memoryService,llm:options.llm,signal,resolveModel:(model,mode)=>/flux|wan/i.test(model)?(mode==="image"?imageModel:videoModel):model});
       if(!result.finalValid){const error=new Error(`Planning failed after ${result.repairAttempts} repairs. Correct the reported nodes or configure WORKFLOW_LLM_BASE_URL and WORKFLOW_LLM_MODEL. ${JSON.stringify(result.validationErrors)}`);throw error;}

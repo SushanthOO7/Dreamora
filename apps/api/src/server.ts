@@ -1,3 +1,4 @@
+import { getWorkflowPreset } from "./workflows.js";
 import { buildModelCatalog, readConfiguredWorkflows } from "./model-catalog.js";
 import { getComfyUIClient } from "./comfy-client.js";
 import { WorkflowValidationFailure } from "./workflow-repair.js";
@@ -128,16 +129,16 @@ function normalizeModelName(raw: string, mode?: "image" | "video"): string {
   // use the mode to pick the correct checkpoint instead of falling through to the first match.
   if (hasFlux && hasWan) {
     if (mode === "video") {
-      return process.env.DEFAULT_VIDEO_MODEL ?? "wan2.2_ti2v_5B_fp16.safetensors";
+      return "wan2.2_ti2v_5B_fp16.safetensors";
     }
-    return process.env.DEFAULT_IMAGE_MODEL ?? "sd_xl_base_1.0.safetensors";
+    return "sd_xl_base_1.0.safetensors";
   }
 
   if (hasFlux) {
-    return process.env.DEFAULT_IMAGE_MODEL ?? "sd_xl_base_1.0.safetensors";
+    return "sd_xl_base_1.0.safetensors";
   }
   if (hasWan) {
-    return process.env.DEFAULT_VIDEO_MODEL ?? "wan2.2_ti2v_5B_fp16.safetensors";
+    return "wan2.2_ti2v_5B_fp16.safetensors";
   }
 
   return text;
@@ -218,10 +219,7 @@ app.get("/api/runtime", async () => ({
 app.get("/api/dashboard", async () => dashboardResponse);
 app.get("/api/models/installed", async () => {
   const [catalog, workflows] = await Promise.all([getComfyUIClient().getObjectInfo(undefined, true), readConfiguredWorkflows()]);
-  return buildModelCatalog(catalog, workflows, {
-    image: process.env.DEFAULT_IMAGE_MODEL?.trim() || "sd_xl_base_1.0.safetensors",
-    video: process.env.DEFAULT_VIDEO_MODEL?.trim() || "wan2.2_ti2v_5B_fp16.safetensors"
-  });
+  return buildModelCatalog(catalog, workflows);
 });
 app.get("/api/models/recommendations", async () => modelRecommendations);
 app.get("/api/strategy", async () => orchestrationStrategy);
@@ -866,8 +864,8 @@ async function getStudioSuggestions(mode: "image" | "video", query: string, proj
         pickMostFrequent(
           modelCounts,
           mode === "image"
-            ? (process.env.DEFAULT_IMAGE_MODEL ?? "sd_xl_base_1.0.safetensors")
-            : (process.env.DEFAULT_VIDEO_MODEL ?? "wan2.2_ti2v_5B_fp16.safetensors")
+            ? ("sd_xl_base_1.0.safetensors")
+            : ("wan2.2_ti2v_5B_fp16.safetensors")
         ),
       aspectRatio: pickMostFrequent(ratioCounts, mode === "image" ? "1:1" : "16:9"),
       quality: pickMostFrequent(qualityCounts, "High"),
@@ -1038,8 +1036,8 @@ app.post<{
   }));
 
   const plan = await createValidatedPlan(prompt, mode, history, {
-    imageModel: process.env.DEFAULT_IMAGE_MODEL ?? "sd_xl_base_1.0.safetensors",
-    videoModel: process.env.DEFAULT_VIDEO_MODEL ?? "wan2.2_ti2v_5B_fp16.safetensors"
+    imageModel: "sd_xl_base_1.0.safetensors",
+    videoModel: "wan2.2_ti2v_5B_fp16.safetensors"
   }, { projectId:cleanText(request.body.projectId)||null, resolveModel: normalizeModelName, ...(Object.hasOwn(request.body, "dag") ? { dag: request.body.dag } : {}) });
   if (!plan.finalValid) reply.code(422);
   return plan;
@@ -1077,8 +1075,8 @@ app.post<{
 
   const prompt = [goal, ...constraints].join(". ");
   const plan = await createValidatedPlan(prompt, mode, history, {
-    imageModel: process.env.DEFAULT_IMAGE_MODEL ?? "sd_xl_base_1.0.safetensors",
-    videoModel: process.env.DEFAULT_VIDEO_MODEL ?? "wan2.2_ti2v_5B_fp16.safetensors"
+    imageModel: "sd_xl_base_1.0.safetensors",
+    videoModel: "wan2.2_ti2v_5B_fp16.safetensors"
   }, { projectId:cleanText(request.body.projectId)||null, resolveModel: normalizeModelName });
   if (!plan.finalValid) reply.code(422);
   return {
@@ -1162,6 +1160,7 @@ app.post<{
     mode: "image" | "video";
     prompt: string;
     model: string;
+    workflowId?: string;
     aspectRatio: string;
     quality: "Standard" | "High" | "Ultra";
     batchSize?: number;
@@ -1175,7 +1174,8 @@ app.post<{
   const mode = request.body.mode;
   const prompt = cleanText(request.body.prompt);
   const model = cleanText(request.body.model);
-  const normalizedModel = normalizeModelName(model, mode);
+  const normalizedModel = model;
+  const workflowId = request.body.workflowId;
   const aspectRatio = cleanText(request.body.aspectRatio);
   const quality = request.body.quality;
   const projectId = cleanText(request.body.projectId) || null;
@@ -1217,6 +1217,23 @@ app.post<{
   if (error) {
     reply.code(400);
     return { error };
+  }
+
+  if (workflowId !== undefined) {
+    try {
+      if (typeof workflowId !== "string" || !workflowId.trim()) throw new Error("workflowId must be a known workflow ID.");
+      getWorkflowPreset(mode, workflowId);
+      if (!Object.hasOwn(request.body, "dag") && getComfyUIClient().mode === "http") {
+        const [catalog, templates] = await Promise.all([getComfyUIClient().getObjectInfo(undefined, true), readConfiguredWorkflows()]);
+        const inventory = buildModelCatalog(catalog, templates);
+        const workflow = inventory.workflows.find(item => item.id === workflowId);
+        if (!workflow?.available) throw new Error(workflow?.reason ?? "Workflow unavailable.");
+        if (!inventory.models.some(item => item.filename === model && item.workflowIds.includes(workflowId))) throw new Error("Selected model is not installed or does not match this workflow. Refresh models and select again.");
+      }
+    } catch (error) {
+      reply.code(400);
+      return { error: error instanceof Error ? error.message : "Invalid workflow selection." };
+    }
   }
 
   if (projectId) {
@@ -1268,6 +1285,7 @@ app.post<{
   try {
     job = await createComfyOrSimulatedJob(run.id, {
       mode,
+      workflowId,
       prompt,
       projectId,
       model: normalizedModel,

@@ -61,6 +61,7 @@ type PreviewState = {
 } | null;
 
 type StudioState = {
+  workflowId: string;
   mode: "image" | "video";
   ratio: string;
   quality: (typeof qualityOptions)[number];
@@ -76,7 +77,13 @@ type StudioState = {
 };
 
 type StudioAction =
-  | { type: "SET_MODE"; mode: "image" | "video"; model: string }
+  | { type: "SET_WORKFLOW"; workflowId: string }
+  | {
+      type: "SET_MODE";
+      mode: "image" | "video";
+      model: string;
+      workflowId: string;
+    }
   | { type: "SET_RATIO"; ratio: string }
   | { type: "SET_QUALITY"; quality: (typeof qualityOptions)[number] }
   | { type: "SET_BATCH"; batch: string }
@@ -96,10 +103,18 @@ type StudioAction =
 
 function studioReducer(state: StudioState, action: StudioAction): StudioState {
   switch (action.type) {
+    case "SET_WORKFLOW":
+      return {
+        ...state,
+        workflowId: action.workflowId,
+        selectedModel: "",
+        submitError: "",
+      };
     case "SET_MODE":
       return {
         ...state,
         mode: action.mode,
+        workflowId: action.workflowId,
         selectedModel: action.model,
         ratio: action.mode === "image" ? "1:1" : "16:9",
         promptText:
@@ -174,6 +189,7 @@ export function StudioWorkbench({
 
   const [state, dispatch] = useReducer(studioReducer, {
     mode: "image",
+    workflowId: "sdxl",
     ratio: "1:1",
     quality: "High",
     batch: "1",
@@ -210,10 +226,18 @@ export function StudioWorkbench({
     };
   }, []);
 
+  const workflows =
+    catalog?.workflows?.filter((workflow) => workflow.mode === state.mode) ??
+    [];
+  const activeWorkflow = workflows.find(
+    (workflow) => workflow.id === state.workflowId,
+  );
   const models = useMemo(
     () =>
-      catalog?.models.filter((model) => model.modes.includes(state.mode)) ?? [],
-    [catalog, state.mode],
+      catalog?.models.filter((model) =>
+        activeWorkflow?.modelIds.includes(model.id),
+      ) ?? [],
+    [catalog, activeWorkflow],
   );
   const activeModel =
     models.find((model) => model.id === state.selectedModel) ??
@@ -223,7 +247,9 @@ export function StudioWorkbench({
       dispatch({ type: "SET_MODEL", model: activeModel.id });
   }, [state.selectedModel, activeModel]);
   const unavailableModels =
-    catalog?.models.filter((model) => !model.modes.includes(state.mode)) ?? [];
+    catalog?.models.filter(
+      (model) => !activeWorkflow?.modelIds.includes(model.id),
+    ) ?? [];
 
   const ratios = state.mode === "image" ? imageRatios : videoRatios;
   const assetScope: "project" | "global" = selectedProjectId
@@ -328,16 +354,19 @@ export function StudioWorkbench({
 
   const handleMode = useCallback(
     (nextMode: "image" | "video") => {
-      const nextModel = catalog?.models.find((model) =>
-        model.modes.includes(nextMode),
-      );
+      if (nextMode === state.mode) return;
+      const choices =
+        catalog?.workflows?.filter((workflow) => workflow.mode === nextMode) ??
+        [];
+      const workflow = choices.find((item) => item.available) ?? choices[0];
       dispatch({
         type: "SET_MODE",
         mode: nextMode,
-        model: nextModel?.id ?? "",
+        model: "",
+        workflowId: workflow?.id ?? (nextMode === "image" ? "sdxl" : "wan22"),
       });
     },
-    [catalog],
+    [catalog, state.mode],
   );
 
   function applyPreset(preset: PromptPreset) {
@@ -410,6 +439,7 @@ export function StudioWorkbench({
     dispatch({ type: "START_GENERATE", notice: "" });
     try {
       const started = await startGeneration({
+        workflowId: state.workflowId,
         mode: state.mode,
         prompt: state.promptText,
         model: activeModel.filename,
@@ -446,6 +476,7 @@ export function StudioWorkbench({
     !state.running &&
     !modelsLoading &&
     !!catalog?.connected &&
+    !!activeWorkflow?.available &&
     !!activeModel &&
     state.promptText.trim().length > 0;
 
@@ -526,6 +557,23 @@ export function StudioWorkbench({
               ))}
             </div>
           )}
+          <Field>
+            <Select
+              label="Workflow"
+              value={activeWorkflow?.id ?? ""}
+              onChange={(workflowId) =>
+                dispatch({ type: "SET_WORKFLOW", workflowId })
+              }
+              disabled={state.running || modelsLoading || !workflows.length}
+              placeholder="Discovering workflows…"
+              options={workflows.map((workflow) => ({
+                value: workflow.id,
+                label:
+                  workflow.label +
+                  (workflow.available ? "" : " — setup required"),
+              }))}
+            />
+          </Field>
           <div className="grid min-w-0 gap-4 sm:grid-cols-2">
             <div className="min-w-0 sm:col-span-2">
               <Select
@@ -559,16 +607,24 @@ export function StudioWorkbench({
               disabled={state.running}
             />
             <Select
-              label="Quality"
-              value={state.quality}
+              label={
+                state.workflowId === "z-image-turbo" ? "Sampling" : "Quality"
+              }
+              value={
+                state.workflowId === "z-image-turbo" ? "turbo" : state.quality
+              }
               onChange={(quality) =>
                 dispatch({
                   type: "SET_QUALITY",
                   quality: quality as StudioState["quality"],
                 })
               }
-              options={qualityOptions.map((value) => ({ value, label: value }))}
-              disabled={state.running}
+              options={
+                state.workflowId === "z-image-turbo"
+                  ? [{ value: "turbo", label: "8-step Turbo" }]
+                  : qualityOptions.map((value) => ({ value, label: value }))
+              }
+              disabled={state.running || state.workflowId === "z-image-turbo"}
             />
             {state.mode === "image" ? (
               <Select
@@ -633,7 +689,8 @@ export function StudioWorkbench({
                     ? "Set COMFYUI_MODE=http on the API and restart it, then refresh models."
                     : !catalog?.connected
                       ? "Check that ComfyUI is running and COMFYUI_URL points to it, then refresh."
-                      : "Install a model supported by the configured workflow. Separate diffusion models also need their matching workflow and default model configuration.")}
+                      : (activeWorkflow?.reason ??
+                        "Choose a workflow and install its required model files, encoders, and VAE."))}
               </AlertDescription>
             </Alert>
           )}
@@ -649,6 +706,12 @@ export function StudioWorkbench({
               </AlertDescription>
             </Alert>
           )}
+        {state.workflowId === "z-image-turbo" && (
+          <p className="mt-4 text-sm text-muted-foreground">
+            This distilled workflow uses 8 steps, CFG 1, and its own sampler
+            settings.
+          </p>
+        )}
         {unavailableModels.length > 0 && (
           <p className="mt-4 text-sm text-muted-foreground">
             {unavailableModels.length} other installed model

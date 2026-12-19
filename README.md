@@ -245,9 +245,13 @@ COMFY_IMAGE_WORKFLOW_PATH=workflows/comfy-template.json
 COMFY_VIDEO_WORKFLOW_PATH=workflows/comfy-video-template.json
 COMFY_VIDEO_CLIP_NAME=umt5_xxl_fp8_e4m3fn_scaled.safetensors
 COMFY_VIDEO_VAE_NAME=pixel_space
-DEFAULT_IMAGE_MODEL=sd_xl_base_1.0.safetensors
-DEFAULT_VIDEO_MODEL=wan2.2_ti2v_5B_fp16.safetensors
 ```
+
+## Workflow selection in Studio
+
+Studio includes a Workflow selector for SDXL / Juggernaut, Z-Image-Turbo, and Wan 2.2 5B (video mode). Models are discovered from live ComfyUI and filtered by the selected preset. The UI sends both `workflowId` and the exact model filename. No default-model environment variables are needed.
+
+Z-Image-Turbo requires `z_image_turbo_bf16.safetensors` in `models/diffusion_models`, `qwen_3_4b.safetensors` in `models/text_encoders`, and `ae.safetensors` in `models/vae`, plus current ComfyUI core nodes. Its bundled API template uses the official preset's 8 steps, CFG 1, `res_multistep` sampler, and `simple` scheduler. Quality controls do not increase its sampling steps. Missing dependencies are displayed in Studio. See `docs/studio-models.md`.
 
 ## Workflow JSON Rules
 

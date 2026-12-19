@@ -26,8 +26,6 @@ export type AppConfig = {
   comfyUrl: string;
   imageWorkflowPath: string | null;
   videoWorkflowPath: string | null;
-  defaultImageModel: string;
-  defaultVideoModel: string;
   port: number;
   host: string;
   corsOrigin: string | true;
@@ -45,10 +43,6 @@ export function getAppConfig(): AppConfig {
       process.env.COMFY_VIDEO_WORKFLOW_PATH ??
       process.env.COMFY_WORKFLOW_PATH ??
       null,
-    defaultImageModel:
-      process.env.DEFAULT_IMAGE_MODEL ?? "sd_xl_base_1.0.safetensors",
-    defaultVideoModel:
-      process.env.DEFAULT_VIDEO_MODEL ?? "wan2.2_ti2v_5B_fp16.safetensors",
     port: Number(process.env.PORT ?? 8787),
     host: process.env.HOST ?? "0.0.0.0",
     corsOrigin: process.env.CORS_ORIGIN ?? true

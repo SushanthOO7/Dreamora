@@ -68,7 +68,7 @@ export function InstalledModels() {
                 </p>
                 <p className="mt-1 text-sm text-muted-foreground">
                   {model.reason ??
-                    `Available for ${model.modes.join(" and ")} with the configured workflow`}
+                    `Available in ${model.workflowIds.map((id) => catalog.workflows.find((workflow) => workflow.id === id)?.label ?? id).join(", ")}`}
                 </p>
               </div>
               <Badge
