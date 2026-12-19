@@ -15,6 +15,7 @@ export type InstalledModel = {
   reason: string | null;
 };
 export type WorkflowChoice = {
+  requiresReference?: boolean;
   id: string;
   label: string;
   mode: "image" | "video";
@@ -100,6 +101,7 @@ export function buildModelCatalog(
         if (!model.modes.includes(preset.mode)) model.modes.push(preset.mode);
       }
     return {
+      requiresReference: preset.id.endsWith("-reference"),
       id: preset.id,
       label: preset.label,
       mode: preset.mode,

@@ -197,6 +197,8 @@ export async function updateRunStatus(
 }
 
 export type StartGenerationRequest = {
+  seed?: number;
+  denoise?: number;
   workflowId?: string;
   mode: "image" | "video";
   prompt: string;
@@ -213,6 +215,7 @@ export type StartGenerationRequest = {
 };
 
 export type StartGenerationResponse = {
+  persistenceWarning?: string;
   jobId: string;
   runId: string;
   status: "queued" | "running" | "completed" | "failed";
@@ -229,6 +232,10 @@ export type GenerationOutputRef = {
 };
 
 export type GenerationStatusResponse = {
+  persistenceWarning?: string;
+  stage?: "queued" | "generating" | "upscaling" | "saving" | "completed" | "failed";
+  elapsedSeconds?: number;
+  savedRun?: SavedRender;
   id: string;
   runId: string;
   status: "queued" | "running" | "completed" | "failed";
@@ -468,7 +475,7 @@ export type InstalledModelCatalog = {
   source: "live" | "snapshot" | "mock";
   connected: boolean;
   warning: string | null;
-  workflows: Array<{ id: string; label: string; mode: "image" | "video"; available: boolean; reason: string | null; modelIds: string[] }>;
+  workflows: Array<{ id: string; label: string; mode: "image" | "video"; available: boolean; reason: string | null; modelIds: string[]; requiresReference?: boolean }>;
   models: Array<{ id: string; filename: string; loader: string; modes: Array<"image" | "video">; workflowIds: string[]; reason: string | null }>;
 };
 export async function getInstalledModels(signal?: AbortSignal): Promise<InstalledModelCatalog> {
@@ -476,3 +483,19 @@ export async function getInstalledModels(signal?: AbortSignal): Promise<Installe
   if (!response.ok) throw new Error(`Could not discover models (${response.status}). Check the API and retry.`);
   return response.json();
 }
+
+export type SavedRender = {
+  backend?: "comfy" | "simulated";
+  id: string; title: string; status: string; createdAt: string; projectId?: string | null; error: string | null;
+  settings: (StartGenerationRequest & { operation?: "generate" | "reference" | "upscale"; sourceRunId?: string; sampling?: Record<string, unknown> }) | null;
+  outputs: Array<GenerationOutputRef & { sizeBytes: number }>;
+};
+export type StorageStatus = {
+  locations: Array<{ label: string; totalBytes: number | null; availableBytes: number | null; lowSpace: boolean; error: string | null }>;
+  note: string; deletesComfyOriginals: boolean;
+};
+export const getSavedRenders = () => getJson<{ renders: SavedRender[] }>("/api/renders");
+export const getStorageStatus = () => getJson<StorageStatus>("/api/storage");
+export const getImageCapabilities = () => getJson<{ upscaleAvailable: boolean; reason: string | null }>("/api/image-capabilities");
+export const deleteRender = (id: string) => deleteJson<{ deleted: boolean }>(`/api/renders/${id}`);
+export const upscaleRender = (id: string, input: { outputIndex: number; denoise: number; prompt?: string; seed?: number }) => postJson<StartGenerationResponse>(`/api/renders/${id}/upscale`, input);

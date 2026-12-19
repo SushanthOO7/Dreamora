@@ -11,3 +11,5 @@ npm-debug.log*
 # Browser test artifacts
 /test-results/
 /playwright-report/
+/apps/api/data/renders/
+/apps/api/data/store.json.tmp

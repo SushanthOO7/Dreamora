@@ -1,4 +1,6 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile, rename, rm } from "node:fs/promises";
+import type { GenerationRequest, ComfyOutputFile } from "./generation.js";
+import type { ComfyWorkflow } from "@dreamora/shared";
 import path from "node:path";
 import {
   projectSummaries,
@@ -32,6 +34,11 @@ export type StoredPrompt = {
 };
 
 export type StoredRun = {
+  settings?: Omit<GenerationRequest, "dag" | "references"> & { width?: number; height?: number; referenceAssetIds?: string[]; denoise?: number; sourceRunId?: string; sourceOutputIndex?: number; sampling?: Record<string, unknown> };
+  workflowDag?: ComfyWorkflow;
+  outputs?: Array<ComfyOutputFile & { localFilename: string; sizeBytes: number }>;
+  jobId?: string;
+  error?: string;
   id: string;
   title: string;
   engine: string;
@@ -221,7 +228,11 @@ function migrateStore(data: Record<string, unknown>): StoreSchema {
 async function writeStore(data: StoreSchema): Promise<void> {
   const dataPath = resolveDataPath();
   await mkdir(path.dirname(dataPath), { recursive: true });
-  await writeFile(dataPath, JSON.stringify(data, null, 2), "utf8");
+  const temporary = `${dataPath}.tmp`;
+  try {
+    await writeFile(temporary, JSON.stringify(data, null, 2), "utf8");
+    await rename(temporary, dataPath);
+  } finally { await rm(temporary, { force: true }).catch(() => {}); }
 }
 
 export async function initStore(): Promise<void> {
@@ -254,10 +265,7 @@ export async function initStore(): Promise<void> {
         (error as NodeJS.ErrnoException).code === "ENOENT";
 
       if (!isNotFound) {
-        console.warn(
-          "Could not read existing store, creating fresh:",
-          error instanceof Error ? error.message : error
-        );
+        throw error; // Never replace an unreadable/corrupt existing library with seed data.
       }
 
       storeCache = seedStore();
@@ -273,7 +281,7 @@ async function persist(): Promise<void> {
     throw new Error("Store not initialized");
   }
 
-  writeQueue = writeQueue.then(async () => {
+  writeQueue = writeQueue.catch(() => {}).then(async () => {
     await writeStore(storeCache as StoreSchema);
   });
 
@@ -328,6 +336,7 @@ export async function createPrompt(input: {
 }
 
 export async function createRun(input: {
+  settings?: StoredRun["settings"];
   title: string;
   engine: string;
   mode: "image" | "video";
@@ -353,7 +362,8 @@ export async function createRun(input: {
     updatedAt: nowIso()
   };
   store.runs.unshift(record);
-  await persist();
+  try { await persist(); }
+  catch (error) { store.runs = store.runs.filter(run => run.id !== record.id); throw error; }
   return record;
 }
 
@@ -566,6 +576,11 @@ export async function updateRunFields(
       | "scoreNotes"
       | "projectId"
       | "referenceAssetIds"
+      | "settings"
+      | "outputs"
+      | "jobId"
+      | "error"
+      | "workflowDag"
     >
   >
 ): Promise<StoredRun> {
@@ -575,6 +590,7 @@ export async function updateRunFields(
   if (!run) {
     throw new Error("Run not found");
   }
+  const before = structuredClone(run);
 
   const updatable: Array<keyof typeof fields> = [
     "status",
@@ -585,6 +601,7 @@ export async function updateRunFields(
     "aspectRatio",
     "quality",
     "scoreNotes"
+    , "jobId", "error"
   ];
 
   for (const key of updatable) {
@@ -612,8 +629,23 @@ export async function updateRunFields(
   if (typeof fields.projectId === "string" || fields.projectId === null) {
     run.projectId = fields.projectId;
   }
+  if (fields.settings) run.settings = fields.settings;
+  if (fields.workflowDag) run.workflowDag = fields.workflowDag;
+  if (fields.outputs) run.outputs = fields.outputs;
 
   run.updatedAt = nowIso();
-  await persist();
+  try { await persist(); }
+  catch (error) {
+    for (const key of Object.keys(run)) if (!(key in before)) delete (run as Record<string, unknown>)[key];
+    Object.assign(run, before);
+    throw error;
+  }
   return run;
+}
+
+export async function deleteStoredRun(id: string): Promise<void> {
+  const store = getStore();
+  const previous = store.runs;
+  store.runs = previous.filter(run => run.id !== id);
+  try { await persist(); } catch (error) { store.runs = previous; throw error; }
 }

@@ -40,12 +40,69 @@ const live = {
   ],
 };
 test.beforeEach(async ({ page }) => {
+  await page.route("**/api/renders", route => route.fulfill({ json: { renders: [] } }));
+  await page.route("**/api/storage", route => route.fulfill({ json: { locations: [{ label: "Application storage", totalBytes: 100 * 1024 ** 3, availableBytes: 20 * 1024 ** 3, lowSpace: false, error: null }], note: "Filesystem space does not include personal quotas.", deletesComfyOriginals: false } }));
+  await page.route("**/api/image-capabilities", route => route.fulfill({ json: { upscaleAvailable: true, reason: null } }));
   await page.route("**/api/models/installed", (route) =>
     route.fulfill({ json: live }),
   );
   await page.route("**/api/assets?**", (route) =>
     route.fulfill({ json: { assets: [] } }),
   );
+});
+
+const saved = {
+  id: "saved-muffin", title: "Muffin", status: "Completed", createdAt: "2026-12-19T00:00:00Z", projectId: null, error: null,
+  settings: { mode: "image", workflowId: "z-image-turbo", model: zimage.filename, prompt: "A chocolate muffin with cream", seed: 425285870428653, aspectRatio: "4:5", quality: "High", batchSize: 1, operation: "generate", referenceAssetIds: [] },
+  outputs: [{ kind: "image", filename: "muffin.png", url: "/muffin-preview.svg", sizeBytes: 1000 }],
+};
+test("restores saved generation settings and starts an upscale from the source", async ({ page }) => {
+  await page.route("**/api/renders", route => route.fulfill({ json: { renders: [saved] } }));
+  await page.route("**/muffin-preview.svg", route => route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="500"><rect width="400" height="500" fill="#76503a"/></svg>' }));
+  await page.route("**/api/renders/saved-muffin/upscale", async route => {
+    expect(route.request().postDataJSON()).toMatchObject({ outputIndex: 0, denoise: 0.2, seed: saved.settings.seed });
+    await route.fulfill({ json: { jobId: "upscale-job", runId: "upscale-run", status: "running", backend: "comfy" } });
+  });
+  await page.route("**/api/generation/upscale-job", route => route.fulfill({ json: { status: "completed", outputs: saved.outputs, savedRun: { ...saved, id: "upscale-run" } } }));
+  await page.goto("/studio");
+  await page.getByRole("button", { name: "Reuse settings", exact: true }).click();
+  await expect(page.getByLabel("Seed (optional)")).toHaveValue(String(saved.settings.seed));
+  await expect(page.getByLabel("Describe your image", { exact: true })).toHaveValue(saved.settings.prompt);
+  await expect(page.getByRole("combobox", { name: "Workflow", exact: true })).toContainText("Z-Image-Turbo");
+  await page.getByRole("button", { name: "Upscale", exact: true }).click();
+  await expect(page.getByText("Completed. Your output and settings are saved below.")).toBeVisible();
+});
+
+test("explains missing upscale dependencies and confirms output deletion", async ({ page }) => {
+  await page.route("**/api/renders", route => route.fulfill({ json: { renders: [saved] } }));
+  await page.route("**/api/image-capabilities", route => route.fulfill({ json: { upscaleAvailable: false, reason: "Missing model_name: RealESRGAN_x4plus.safetensors. Install it and refresh models." } }));
+  await page.route("**/api/renders/saved-muffin", route => route.fulfill({ json: { deleted: true } }));
+  await page.goto("/studio");
+  await expect(page.getByRole("button", { name: "Upscale", exact: true })).toBeDisabled();
+  await expect(page.getByText(/Upscale setup: Missing model_name/)).toBeVisible();
+  page.once("dialog", async dialog => { expect(dialog.message()).toContain("ComfyUI originals remain"); await dialog.accept(); });
+  const deleted = page.waitForRequest(request => request.method() === "DELETE");
+  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  expect((await deleted).url()).toContain("/api/renders/saved-muffin");
+});
+
+test("reference workflow submits one selected image and its change strength", async ({ page }) => {
+  const referenceWorkflow = { id: "z-image-reference", label: "Z-Image-Turbo · reference image", mode: "image", available: true, reason: null, modelIds: [zimage.id], requiresReference: true };
+  await page.route("**/api/models/installed", route => route.fulfill({ json: { ...live, workflows: [...live.workflows, referenceWorkflow] } }));
+  await page.route("**/api/assets?**", route => route.fulfill({ json: { assets: [{ id: "reference-1", filename: "reference.png", role: "secondary", previewUrl: "/reference.png" }] } }));
+  await page.route("**/api/generation/start", async route => {
+    expect(route.request().postDataJSON()).toMatchObject({ workflowId: "z-image-reference", referenceAssetIds: ["reference-1"], denoise: 0.45, batchSize: 1 });
+    await route.fulfill({ status: 507, json: { error: "Storage is full. Free space and retry." } });
+  });
+  await page.goto("/studio");
+  await page.getByRole("combobox", { name: "Workflow", exact: true }).click();
+  await page.getByRole("option", { name: "Z-Image-Turbo · reference image", exact: true }).click();
+  await expect(page.getByLabel("Reference change strength: 0.45")).toBeVisible();
+  await page.getByRole("button", { name: /References/ }).click();
+  await page.getByRole("button").filter({ has: page.getByAltText("reference.png") }).click();
+  await page.getByRole("button", { name: "Generate image", exact: true }).click();
+  await expect(page.getByText(/Storage is full. Free space and retry/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Generate image", exact: true })).toBeEnabled();
 });
 test("uses detected names, disables unsupported models, and previews completed output", async ({
   page,

@@ -20,8 +20,10 @@ import {
   listAssets,
   startGeneration,
   uploadAsset,
+  upscaleRender,
 } from "../lib/client-api";
-import type { GenerationOutputRef, StudioAsset } from "../lib/client-api";
+import type { GenerationOutputRef, StudioAsset, SavedRender } from "../lib/client-api";
+import { RenderLibrary } from "./render-library";
 
 import { useModelCatalog } from "../lib/use-model-catalog";
 import { Button } from "./ui/button";
@@ -77,6 +79,7 @@ type StudioState = {
 };
 
 type StudioAction =
+  | { type: "REUSE"; run: SavedRender; modelId: string }
   | { type: "SET_WORKFLOW"; workflowId: string }
   | {
       type: "SET_MODE";
@@ -103,6 +106,10 @@ type StudioAction =
 
 function studioReducer(state: StudioState, action: StudioAction): StudioState {
   switch (action.type) {
+    case "REUSE": {
+      const settings = action.run.settings!;
+      return { ...state, mode: settings.mode, workflowId: settings.workflowId ?? "sdxl", selectedModel: action.modelId, promptText: settings.prompt, ratio: settings.aspectRatio, quality: settings.quality, batch: String(settings.batchSize ?? 1), videoDuration: (settings.durationSeconds ?? 5) as StudioState["videoDuration"], videoFps: (settings.fps ?? 24) as StudioState["videoFps"], submitError: "", runtimeNotice: settings.operation === "upscale" ? "Loaded the source generation settings. Use Upscale on a saved image to repeat refinement." : "Settings restored. Verify that the saved model and workflow are still available." };
+    }
     case "SET_WORKFLOW":
       return {
         ...state,
@@ -214,6 +221,9 @@ export function StudioWorkbench({
   const [assetError, setAssetError] = useState("");
   const [uploading, setUploading] = useState(false);
   const [showReferences, setShowReferences] = useState(false);
+  const [seed, setSeed] = useState("");
+  const [referenceStrength, setReferenceStrength] = useState("0.45");
+  const [libraryRevision, setLibraryRevision] = useState(0);
 
   const abortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
@@ -232,6 +242,7 @@ export function StudioWorkbench({
   const activeWorkflow = workflows.find(
     (workflow) => workflow.id === state.workflowId,
   );
+  const requiresReference = activeWorkflow?.requiresReference ?? state.workflowId.endsWith("-reference");
   const models = useMemo(
     () =>
       catalog?.models.filter((model) =>
@@ -319,7 +330,7 @@ export function StudioWorkbench({
       await refreshAssets(assetScope, selectedProjectId);
     } catch {
       if (!mountedRef.current) return;
-      setAssetError("Could not upload reference image.");
+      setAssetError("Could not upload reference image. Check API storage and the 10 MiB upload limit.");
     } finally {
       if (mountedRef.current) setUploading(false);
     }
@@ -343,6 +354,10 @@ export function StudioWorkbench({
     setAssetError("");
     if (selectedReferenceIds.includes(asset.id)) {
       setSelectedReferenceIds((prev) => prev.filter((id) => id !== asset.id));
+      return;
+    }
+    if (requiresReference) {
+      setSelectedReferenceIds([asset.id]);
       return;
     }
     if (selectedReferenceIds.length >= MAX_REFERENCES) {
@@ -377,7 +392,7 @@ export function StudioWorkbench({
 
   async function pollGeneration(jobId: string, signal: AbortSignal) {
     let attempts = 0;
-    const maxAttempts = 240;
+    const maxAttempts = 480;
     while (attempts < maxAttempts && !signal.aborted) {
       attempts += 1;
       await new Promise((resolve) => {
@@ -389,18 +404,24 @@ export function StudioWorkbench({
         if (signal.aborted || !mountedRef.current) return;
         if (status.status === "completed") {
           if (status.outputs && status.outputs.length > 0) {
-            dispatch({ type: "PREVIEW_SET", jobId, outputs: status.outputs });
+            dispatch({ type: "PREVIEW_SET", jobId, outputs: status.savedRun?.outputs?.length ? status.savedRun.outputs : status.outputs });
           }
+          dispatch({ type: "SET_NOTICE", notice: "Completed. Your output and settings are saved below." });
+          setLibraryRevision(value => value + 1);
           dispatch({ type: "GENERATION_DONE" });
           return;
         }
         if (status.status === "failed") {
+          setLibraryRevision(value => value + 1);
           dispatch({
             type: "GENERATION_ERROR",
             error: status.error ?? "Generation failed.",
           });
           return;
         }
+        const stage = status.stage ?? "generating";
+        const labels = { queued: "Queued in ComfyUI", generating: "Generating", upscaling: "Upscaling", saving: "Saving output", completed: "Completed", failed: "Failed" };
+        dispatch({ type: "SET_NOTICE", notice: `${labels[stage]} · ${status.elapsedSeconds ?? Math.round(attempts * 2.5)}s elapsed${status.persistenceWarning ? ` · ${status.persistenceWarning} Your GPU job is still being tracked; do not submit it again.` : ""}` });
       } catch {
         if (!mountedRef.current) return;
         dispatch({
@@ -428,7 +449,13 @@ export function StudioWorkbench({
       setAssetError("Some references unavailable.");
       return;
     }
-    if (selectedAssets.length > 0 && selectedPrimaryCount !== 1) {
+    if (requiresReference && selectedAssets.length !== 1) {
+      setAssetError("Select one reference image below."); setShowReferences(true); return;
+    }
+    if (!requiresReference && selectedAssets.length > 0) {
+      setAssetError("Choose a reference-image workflow to use these images."); return;
+    }
+    if (!requiresReference && selectedAssets.length > 0 && selectedPrimaryCount !== 1) {
       setAssetError("Select exactly one primary reference.");
       return;
     }
@@ -438,6 +465,7 @@ export function StudioWorkbench({
     abortRef.current = controller;
     dispatch({ type: "START_GENERATE", notice: "" });
     try {
+      if (seed.trim() && (!Number.isSafeInteger(Number(seed)) || Number(seed) < 0)) throw new Error("Seed must be a non-negative whole number, or leave it empty for a random seed.");
       const started = await startGeneration({
         workflowId: state.workflowId,
         mode: state.mode,
@@ -445,7 +473,9 @@ export function StudioWorkbench({
         model: activeModel.filename,
         aspectRatio: state.ratio,
         quality: state.quality,
-        batchSize: state.mode === "image" ? Number(state.batch) : 1,
+        batchSize: state.mode === "image" && !requiresReference ? Number(state.batch) : 1,
+        seed: seed.trim() ? Number(seed) : undefined,
+        denoise: requiresReference ? Number(referenceStrength) : undefined,
         durationSeconds:
           state.mode === "video" ? state.videoDuration : undefined,
         fps: state.mode === "video" ? state.videoFps : undefined,
@@ -469,6 +499,32 @@ export function StudioWorkbench({
             ? error.message
             : "Could not start generation.",
       });
+      setLibraryRevision(value => value + 1);
+    }
+  }
+
+  function handleReuse(run: SavedRender) {
+    if (!run.settings) return;
+    const model = catalog?.models.find(item => item.filename === run.settings!.model);
+    dispatch({ type: "REUSE", run, modelId: model?.id ?? `missing:${run.settings.model}` });
+    setSeed(String(run.settings.seed ?? ""));
+    setReferenceStrength(String(run.settings.denoise ?? 0.45));
+    setSelectedProjectId(run.projectId ?? null);
+    setSelectedReferenceIds(run.settings.operation === "reference" ? run.settings.referenceAssetIds ?? [] : []);
+    if (run.settings.operation === "reference") setShowReferences(true);
+  }
+  async function handleUpscale(run: SavedRender, index: number, denoise: number, prompt: string) {
+    abortRef.current?.abort();
+    const controller = new AbortController(); abortRef.current = controller;
+    dispatch({ type: "START_GENERATE", notice: "Preparing upscale…" });
+    try {
+      const started = await upscaleRender(run.id, { outputIndex: index, denoise, prompt: prompt.trim() || undefined, seed: run.settings?.seed });
+      if (!mountedRef.current || controller.signal.aborted) return;
+      await pollGeneration(started.jobId, controller.signal);
+    } catch (error) {
+      if (!mountedRef.current) return;
+      dispatch({ type: "GENERATION_ERROR", error: error instanceof Error ? error.message : "Could not upscale image." });
+      setLibraryRevision(value => value + 1);
     }
   }
 
@@ -608,10 +664,10 @@ export function StudioWorkbench({
             />
             <Select
               label={
-                state.workflowId === "z-image-turbo" ? "Sampling" : "Quality"
+                state.workflowId.startsWith("z-image") ? "Sampling" : "Quality"
               }
               value={
-                state.workflowId === "z-image-turbo" ? "turbo" : state.quality
+                state.workflowId.startsWith("z-image") ? "turbo" : state.quality
               }
               onChange={(quality) =>
                 dispatch({
@@ -620,22 +676,22 @@ export function StudioWorkbench({
                 })
               }
               options={
-                state.workflowId === "z-image-turbo"
+                state.workflowId.startsWith("z-image")
                   ? [{ value: "turbo", label: "8-step Turbo" }]
                   : qualityOptions.map((value) => ({ value, label: value }))
               }
-              disabled={state.running || state.workflowId === "z-image-turbo"}
+              disabled={state.running || state.workflowId.startsWith("z-image")}
             />
             {state.mode === "image" ? (
               <Select
                 label="Images"
-                value={state.batch}
+                value={requiresReference ? "1" : state.batch}
                 onChange={(batch) => dispatch({ type: "SET_BATCH", batch })}
-                options={batchOptions.map((value) => ({
+                options={(requiresReference ? ["1"] : batchOptions).map((value) => ({
                   value,
                   label: `${value} image${value === "1" ? "" : "s"}`,
                 }))}
-                disabled={state.running}
+                disabled={state.running || requiresReference}
               />
             ) : (
               <>
@@ -672,6 +728,16 @@ export function StudioWorkbench({
               </>
             )}
           </div>
+          <Field>
+            <FieldLabel htmlFor="generation-seed">Seed (optional)</FieldLabel>
+            <input id="generation-seed" type="text" inputMode="numeric" value={seed} onChange={event => setSeed(event.target.value)} disabled={state.running} placeholder="Random for each generation" className="h-9 w-full rounded-md border bg-transparent px-3 text-sm" />
+            <p className="text-xs text-muted-foreground">Saved with every output. Reuse it to compare settings.</p>
+          </Field>
+          {requiresReference && <Field>
+            <FieldLabel htmlFor="reference-strength">Reference change strength: {referenceStrength}</FieldLabel>
+            <input id="reference-strength" type="range" min="0.05" max="0.85" step="0.05" value={referenceStrength} onChange={event => setReferenceStrength(event.target.value)} disabled={state.running} />
+            <p className="text-sm text-muted-foreground">Choose one image in References below. Lower strength preserves more of its composition; higher strength changes more. This workflow creates one image and does not guarantee exact identity or logos.</p>
+          </Field>}
         </FieldGroup>
         {!modelsLoading &&
           (!catalog?.connected || !models.length || modelsError) && (
@@ -706,7 +772,7 @@ export function StudioWorkbench({
               </AlertDescription>
             </Alert>
           )}
-        {state.workflowId === "z-image-turbo" && (
+        {state.workflowId.startsWith("z-image") && (
           <p className="mt-4 text-sm text-muted-foreground">
             This distilled workflow uses 8 steps, CFG 1, and its own sampler
             settings.
@@ -722,7 +788,7 @@ export function StudioWorkbench({
         <div className="mt-6 flex flex-col gap-4 border-t pt-5 sm:flex-row sm:items-center sm:justify-between xl:flex-col xl:items-stretch">
           <p className="min-w-0 text-sm text-muted-foreground">
             {state.running
-              ? "Rendering on ComfyUI. Your preview will appear when ready."
+              ? state.runtimeNotice || "Submitting to ComfyUI…"
               : "Start with one image. Refine your prompt, then explore."}
           </p>
           <Button
@@ -739,7 +805,7 @@ export function StudioWorkbench({
             {state.running ? "Generating…" : `Generate ${state.mode}`}
           </Button>
         </div>
-        {(state.submitError || state.runtimeNotice) && (
+        {(state.submitError || (!state.running && state.runtimeNotice)) && (
           <Alert
             className="mt-4"
             variant={state.submitError ? "destructive" : "default"}
@@ -839,6 +905,7 @@ export function StudioWorkbench({
           )}
         </div>
       </div>
+      <div className="xl:col-span-2"><RenderLibrary revision={libraryRevision} busy={state.running} onReuse={handleReuse} onUpscale={handleUpscale} onDeleted={() => dispatch({ type: "PREVIEW_CLEAR" })} onPreview={run => dispatch({ type: "PREVIEW_SET", jobId: run.id, outputs: run.outputs })} /></div>
     </div>
   );
 }

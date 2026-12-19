@@ -9,6 +9,8 @@ export interface ComfyUIClient {
   submitWorkflow(dag: ComfyWorkflow): Promise<string>;
   getHistory(promptId: string): Promise<Record<string, ComfyHistoryEntry>>;
   getOutput(file: ComfyFile, range?: string): Promise<Response>;
+  uploadImage?(content: Uint8Array, filename: string): Promise<string>;
+  getQueue?(): Promise<{ running: string[]; pending: string[] }>;
 }
 export class ComfyUIValidationError extends Error {
   constructor(readonly validationErrors: WorkflowValidationError[]) { super("ComfyUI workflow validation failed."); }
@@ -80,6 +82,22 @@ export class HttpComfyUIClient implements ComfyUIClient {
     const payload: unknown = await (await this.request(`/history/${encodeURIComponent(promptId)}`)).json();
     if (!isRecord(payload) || !Object.values(payload).every(isRecord)) throw new Error("Malformed ComfyUI history response");
     return payload as Record<string, ComfyHistoryEntry>;
+  }
+  async uploadImage(content: Uint8Array, filename: string): Promise<string> {
+    const form = new FormData();
+    form.set("image", new Blob([new Uint8Array(content)], { type: "image/png" }), filename);
+    form.set("type", "input");
+    form.set("overwrite", "false");
+    const payload = await (await this.request("/upload/image", { method: "POST", body: form })).json();
+    if (!isRecord(payload) || typeof payload.name !== "string" || !payload.name || payload.name.includes("..")) throw new Error("ComfyUI upload response is invalid.");
+    const subfolder = typeof payload.subfolder === "string" ? payload.subfolder : "";
+    if (subfolder.includes("..") || subfolder.startsWith("/")) throw new Error("ComfyUI upload folder is invalid.");
+    return subfolder ? `${subfolder}/${payload.name}` : payload.name;
+  }
+  async getQueue(): Promise<{ running: string[]; pending: string[] }> {
+    const payload = await (await this.request("/queue")).json();
+    const ids = (entries: unknown) => Array.isArray(entries) ? entries.filter(Array.isArray).map(entry => entry[1]).filter((id): id is string => typeof id === "string") : [];
+    return { running: ids(payload.queue_running), pending: ids(payload.queue_pending) };
   }
   async getOutput(file: ComfyFile, range?: string): Promise<Response> {
     const params = new URLSearchParams(file);

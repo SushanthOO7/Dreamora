@@ -1,4 +1,7 @@
 import { getWorkflowPreset } from "./workflows.js";
+import { registerRenderRoutes, archiveJobOutputs, saveJobSettings, publicRender } from "./render-library.js";
+import { buildImageOperation, normalizeSeed } from "./image-operations.js";
+import { checkGenerationStorage, friendlyStorageError } from "./storage.js";
 import { buildModelCatalog, readConfiguredWorkflows } from "./model-catalog.js";
 import { getComfyUIClient } from "./comfy-client.js";
 import { WorkflowValidationFailure } from "./workflow-repair.js";
@@ -15,6 +18,7 @@ import {
   ComfySubmissionFailure,
   getGenerationJob,
   startComfyPolling
+  , ratioToResolution, trackSubmittedJob
 } from "./generation.js";
 import { createValidatedPlan } from "./planner.js";
 import { registerMcpRoutes } from "./mcp-http.js";
@@ -72,12 +76,13 @@ await app.register(multipart, {
   }
 });
 
-app.setErrorHandler((error: Error & { statusCode?: number }, _request, reply) => {
+app.setErrorHandler((error: Error & { statusCode?: number; code?: string }, _request, reply) => {
   app.log.error(error);
-  reply.code(error.statusCode ?? 500).send({
-    error: error.message ?? "Internal server error"
+  reply.code(["ENOSPC", "EDQUOT"].includes(error.code ?? "") ? 507 : error.statusCode ?? 500).send({
+    error: friendlyStorageError(error)
   });
 });
+registerRenderRoutes(app);
 
 function formatRelativeTime(isoDate: string): string {
   const date = new Date(isoDate);
@@ -613,11 +618,11 @@ app.post("/api/assets/upload", async (request, reply) => {
   try {
     await writeAssetFile(filePath, content);
   } catch (error) {
-    reply.code(500);
+    reply.code(["ENOSPC", "EDQUOT"].includes((error as NodeJS.ErrnoException).code ?? "") ? 507 : 500);
     return {
       error:
         error instanceof Error
-          ? `Could not persist uploaded asset file: ${error.message}`
+          ? `Could not persist uploaded asset file: ${friendlyStorageError(error)}`
           : "Could not persist uploaded asset file"
     };
   }
@@ -638,11 +643,11 @@ app.post("/api/assets/upload", async (request, reply) => {
     return toPublicAsset(asset);
   } catch (error) {
     await deleteAssetFile(filePath).catch(() => undefined);
-    reply.code(500);
+    reply.code(["ENOSPC", "EDQUOT"].includes((error as NodeJS.ErrnoException).code ?? "") ? 507 : 500);
     return {
       error:
         error instanceof Error
-          ? `Could not persist uploaded asset metadata: ${error.message}`
+          ? `Could not persist uploaded asset metadata: ${friendlyStorageError(error)}`
           : "Could not persist uploaded asset metadata"
     };
   }
@@ -927,7 +932,8 @@ function getRegenerationPolicyDecision(jobId: string) {
 
 function resolveReferenceAssetsForGeneration(
   projectId: string | null,
-  referenceAssetIds: string[]
+  referenceAssetIds: string[],
+  requirePrimary = true,
 ): Array<{ id: string; path: string; weight: number; role: "primary" | "secondary" }> {
   if (referenceAssetIds.length === 0) {
     return [];
@@ -966,7 +972,7 @@ function resolveReferenceAssetsForGeneration(
   }
 
   const primaryCount = assets.filter((asset) => asset.role === "primary").length;
-  if (primaryCount !== 1) {
+  if (requirePrimary && primaryCount !== 1) {
     throw new Error(
       "Exactly one selected reference must be marked as primary."
     );
@@ -1161,6 +1167,8 @@ app.post<{
     prompt: string;
     model: string;
     workflowId?: string;
+    seed?: number;
+    denoise?: number;
     aspectRatio: string;
     quality: "Standard" | "High" | "Ultra";
     batchSize?: number;
@@ -1171,11 +1179,17 @@ app.post<{
     referenceAssetIds?: string[];
   };
 }>("/api/generation/start", async (request, reply) => {
+  if (!request.body || typeof request.body !== "object") return reply.code(400).send({ error: "Generation request is required." });
   const mode = request.body.mode;
   const prompt = cleanText(request.body.prompt);
   const model = cleanText(request.body.model);
   const normalizedModel = model;
   const workflowId = request.body.workflowId;
+  let seed: number;
+  try { seed = normalizeSeed(request.body.seed); } catch (error) { return reply.code(400).send({ error: (error as Error).message }); }
+  const referenceWorkflow = typeof workflowId === "string" && workflowId.endsWith("-reference");
+  const denoise = referenceWorkflow ? request.body.denoise ?? 0.45 : undefined;
+  if (denoise !== undefined && (typeof denoise !== "number" || !Number.isFinite(denoise) || denoise < 0.05 || denoise > 0.85)) return reply.code(400).send({ error: "Reference strength must be between 0.05 and 0.85." });
   const aspectRatio = cleanText(request.body.aspectRatio);
   const quality = request.body.quality;
   const projectId = cleanText(request.body.projectId) || null;
@@ -1206,6 +1220,9 @@ app.post<{
     reply.code(400);
     return { error: "quality must be 'Standard', 'High', or 'Ultra'" };
   }
+
+  if (prompt.length > 20000 || !Number.isFinite(rawBatch) || !Number.isInteger(rawBatch)) return reply.code(400).send({ error: "Prompt must be at most 20000 characters and batch size must be a whole number." });
+  if (!(mode === "image" ? ["1:1", "4:5", "3:4", "16:9", "9:16"] : ["16:9", "9:16"]).includes(aspectRatio)) return reply.code(400).send({ error: "Unsupported aspect ratio for this mode." });
 
   const error = requireFields([
     { key: "prompt", value: prompt },
@@ -1251,7 +1268,7 @@ app.post<{
     role: "primary" | "secondary";
   }> = [];
   try {
-    references = resolveReferenceAssetsForGeneration(projectId, referenceAssetIds);
+    references = resolveReferenceAssetsForGeneration(projectId, referenceAssetIds, !referenceWorkflow);
   } catch (validationError) {
     reply.code(400);
     return {
@@ -1260,6 +1277,20 @@ app.post<{
           ? validationError.message
           : "Invalid reference asset selection."
     };
+  }
+
+  if (referenceWorkflow && references.length !== 1) return reply.code(400).send({ error: "Select exactly one reference image for this workflow." });
+  if (!referenceWorkflow && references.length && !Object.hasOwn(request.body, "dag")) return reply.code(400).send({ error: "Choose a reference-image workflow to use uploaded image pixels." });
+  if (referenceWorkflow && batchSize !== 1) return reply.code(400).send({ error: "Reference workflows generate one image at a time." });
+  await checkGenerationStorage();
+  let referenceDag: ReturnType<typeof buildImageOperation> | undefined;
+  if (referenceWorkflow) {
+    const client = getComfyUIClient();
+    if (!client.uploadImage || client.mode !== "http") return reply.code(400).send({ error: "Reference images require live ComfyUI image upload." });
+    const content = await readLocalFile(references[0].path);
+    const image = await client.uploadImage(content, `${crypto.randomUUID()}.png`);
+    await client.getObjectInfo(undefined, true);
+    referenceDag = buildImageOperation({ kind: "reference", family: workflowId === "sdxl-reference" ? "sdxl" : "z-image-turbo", model, image, prompt, seed, denoise: denoise!, steps: quality === "Ultra" ? 42 : quality === "High" ? 30 : 20, ...ratioToResolution(aspectRatio, "image") });
   }
 
   const run = await createRun({
@@ -1279,6 +1310,7 @@ app.post<{
     batchSize: mode === "image" ? batchSize : 1,
     projectId,
     referenceAssetIds: references.map((item) => item.id)
+    , settings: { mode, workflowId: workflowId ?? (mode === "image" ? "sdxl" : "wan22"), model, prompt, seed, aspectRatio, quality, batchSize: mode === "image" ? batchSize : 1, durationSeconds, fps, projectId, operation: referenceWorkflow ? "reference" : "generate", denoise, referenceAssetIds, ...ratioToResolution(aspectRatio, mode) }
   });
 
   let job: Awaited<ReturnType<typeof createComfyOrSimulatedJob>>;
@@ -1286,6 +1318,8 @@ app.post<{
     job = await createComfyOrSimulatedJob(run.id, {
       mode,
       workflowId,
+      seed,
+      operation: referenceWorkflow ? "reference" : "generate",
       prompt,
       projectId,
       model: normalizedModel,
@@ -1294,8 +1328,8 @@ app.post<{
       batchSize,
       durationSeconds,
       fps,
-      references,
-      ...(Object.hasOwn(request.body, "dag") ? { dag: request.body.dag } : {})
+      references: referenceWorkflow ? [] : references,
+      ...(referenceDag ? { dag: referenceDag } : Object.hasOwn(request.body, "dag") ? { dag: request.body.dag } : {})
     });
   } catch (error) {
     await updateRunFields(run.id, {
@@ -1315,10 +1349,11 @@ app.post<{
   }
 
   if (job.promptId && job.status === "running") {
-    await updateRunStatus(run.id, "Running");
-    startComfyPolling(
+    await trackSubmittedJob(
       job,
+      async () => { await saveJobSettings(run.id, job); await updateRunStatus(run.id, "Running"); },
       async (outputCount, duration) => {
+        await archiveJobOutputs(job.id);
         const output =
           mode === "image"
             ? `${outputCount} image(s)`
@@ -1351,6 +1386,7 @@ app.post<{
           duration,
           backend: job.backend,
           output: reason
+          , error: reason
         });
 
         const policy = getRegenerationPolicyDecision(job.id);
@@ -1379,6 +1415,7 @@ app.post<{
     objectInfoSource: job.objectInfoSource,
     runtimeMode: job.runtimeMode,
     catalogWarning: job.catalogWarning
+    , persistenceWarning: job.persistenceWarning
   };
 });
 
@@ -1387,6 +1424,8 @@ app.get<{
 }>("/api/generation/:id", async (request, reply) => {
   const job = getGenerationJob(request.params.id);
   if (!job) {
+    const run = getStore().runs.find(item => item.jobId === request.params.id);
+    if (run) return { id: request.params.id, runId: run.id, status: run.status === "Completed" ? "completed" : "failed", stage: run.status === "Completed" ? "completed" : "failed", backend: run.backend, error: run.error ?? null, outputs: publicRender(run).outputs, savedRun: publicRender(run) };
     reply.code(404);
     return {
       error: "Job not found"
@@ -1403,6 +1442,11 @@ app.get<{
     id: job.id,
     runId: job.runId,
     status: job.status,
+    stage: job.stage,
+    persistenceWarning: job.persistenceWarning,
+    operation: job.operation,
+    elapsedSeconds: Math.floor((Date.now() - job.createdAt) / 1000),
+    savedRun: (() => { const run = getStore().runs.find(item => item.id === job.runId); return run ? publicRender(run) : null; })(),
     backend: job.backend,
     error: job.error ?? null,
     outputSummary: job.outputSummary ?? null,
@@ -1532,6 +1576,9 @@ const host = process.env.HOST ?? "0.0.0.0";
 
 try {
   await initStore();
+  for (const run of getStore().runs.filter(item => item.settings && ["Queued", "Running"].includes(item.status))) {
+    await updateRunFields(run.id, { status: "Interrupted", error: "The API restarted during this job. Check ComfyUI history before retrying; GPU execution may have continued." });
+  }
   await app.listen({ port, host });
 } catch (error) {
   app.log.error(error);

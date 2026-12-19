@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:http";
 import { getComfyObjectInfoSnapshot } from "@dreamora/shared";
 import valid from "../../../packages/shared/src/fixtures/comfy-valid-workflow.json";
-import { createComfyOrSimulatedJob, getGenerationJob, startComfyPolling } from "./generation.js";
+import { createComfyOrSimulatedJob, getGenerationJob, startComfyPolling, trackSubmittedJob } from "./generation.js";
 let server: Server | undefined;
 afterEach(async () => { vi.unstubAllEnvs(); vi.restoreAllMocks(); if (server) { server.closeAllConnections(); await new Promise<void>(r => server!.close(() => r())); server=undefined; } });
 async function start(history: unknown) {
@@ -26,4 +26,25 @@ it("bounds total runtime instead of leaving queued jobs running forever",async()
   vi.spyOn(Date,"now").mockReturnValue(Date.now()+16*60_000);
   const reason=await new Promise<string>((resolve,reject)=>startComfyPolling(job,async()=>reject(Error("must time out")),async reason=>{resolve(reason);}));
   expect(reason).toMatch(/runtime limit/);expect(getGenerationJob(job.id)?.status).toBe("failed");
+});
+it("keeps a failed job readable when disk-full also prevents failure writeback", async () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const job = await start({ runtime: { status: { status_str: "error", messages: [["execution_error", { exception_message: "No space left on device" }]] }, outputs: {} } });
+  await new Promise<void>(resolve => startComfyPolling(job, async () => {}, async () => {
+    resolve(); throw Object.assign(new Error("metadata disk full"), { code: "ENOSPC" });
+  }));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(getGenerationJob(job.id)).toMatchObject({ status: "failed", stage: "failed" });
+  expect(warn).toHaveBeenCalled();
+});
+it("continues observing an accepted GPU job when submission metadata cannot be saved", async () => {
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  const job = await start({ runtime: { status: { status_str: "success" }, outputs: { "9": { images: [{ filename: "render.png", subfolder: "", type: "output" }] } } } });
+  let completed!: () => void;
+  const observed = new Promise<void>(resolve => { completed = resolve; });
+  const warning = await trackSubmittedJob(job, async () => { throw Object.assign(new Error("disk full"), { code: "ENOSPC" }); }, async () => { completed(); }, async reason => { throw new Error(reason); });
+  expect(warning).toMatch(/Storage is full/);
+  await observed;
+  await new Promise(resolve => setTimeout(resolve, 10));
+  expect(getGenerationJob(job.id)?.status).toBe("completed");
 });

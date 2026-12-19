@@ -5,8 +5,12 @@ import { getComfyUIClient, ComfyUIHttpError, type ComfyUIClient, type ObjectInfo
 import { repairComfyWorkflow, requireValidatedDag, type WorkflowRepairResult, type WorkflowLLM } from "./workflow-repair.js";
 import { getWorkflowLLM } from "./workflow-llm.js";
 import { readFile } from "node:fs/promises";
+import { normalizeSeed } from "./image-operations.js";
+import { friendlyStorageError } from "./storage.js";
 
 export type GenerationRequest = {
+  seed?: number;
+  operation?: "generate" | "reference" | "upscale";
   workflowId?: string;
   projectId?: string | null;
   mode: "image" | "video";
@@ -83,7 +87,10 @@ export type ValidatedWorkflowPlan = WorkflowRepairResult & {
   memory: MemoryResult;
 };
 export type GenerationJob = Partial<ValidatedWorkflowPlan> & {
+  persistenceWarning?: string;
   runtimeMode?: "http" | "mock";
+  stage?: "queued" | "generating" | "upscaling" | "saving" | "completed" | "failed";
+  operation?: "generate" | "reference" | "upscale";
   id: string;
   runId: string;
   backend: GenerationBackend;
@@ -117,7 +124,7 @@ function randomSeed(): number {
   return Math.floor(Math.random() * 2_147_483_647) + 1;
 }
 
-function ratioToResolution(ratio: string, mode: "image" | "video"): { width: number; height: number } {
+export function ratioToResolution(ratio: string, mode: "image" | "video"): { width: number; height: number } {
   const presetsImage: Record<string, { width: number; height: number }> = {
     "1:1": { width: 1024, height: 1024 },
     "4:5": { width: 896, height: 1120 },
@@ -310,7 +317,7 @@ function applyWorkflowTokens(
   const { width, height } = ratioToResolution(request.aspectRatio, request.mode);
   const steps = getWorkflowPreset(request.mode, request.workflowId).id === "z-image-turbo" ? 8 : qualityToSteps(request.quality);
   const batch = request.mode === "image" ? request.batchSize ?? 1 : 1;
-  const seed = randomSeed();
+  const seed = normalizeSeed(request.seed);
   const videoFps = clampVideoFps(request.fps);
   const videoDuration = clampVideoDuration(request.durationSeconds);
   const videoLength = computeWanVideoLength(videoDuration, videoFps);
@@ -546,6 +553,10 @@ function clearJobPoller(jobId: string): void {
 export function getGenerationJob(jobId: string): GenerationJob | null {
   return jobs.get(jobId) ?? null;
 }
+export function forgetGenerationJob(jobId: string): void {
+  clearJobPoller(jobId);
+  jobs.delete(jobId);
+}
 
 function pruneJobs(): void {
   if (jobs.size <= MAX_JOB_CACHE) {
@@ -586,6 +597,7 @@ export async function createComfyOrSimulatedJob(runId: string, request: Generati
     id: crypto.randomUUID(), runId,
     backend: submission.runtimeMode === "mock" ? "simulated" : "comfy",
     runtimeMode: submission.runtimeMode,
+    operation: request.operation ?? "generate", stage: "queued",
     status: "running", mode: request.mode, createdAt: Date.now(), startedAt: Date.now(),
     promptId: submission.promptId, workflowPath: submission.workflowPath
   };
@@ -595,6 +607,24 @@ export async function createComfyOrSimulatedJob(runId: string, request: Generati
 const POLL_INITIAL_MS = 2000;
 const POLL_MAX_MS = 10_000;
 const POLL_BACKOFF = 1.5;
+
+export async function trackSubmittedJob(
+  job: GenerationJob,
+  persistSubmission: () => Promise<void>,
+  onCompleted: (outputCount: number, duration: string) => Promise<void>,
+  onFailed: (reason: string, duration: string) => Promise<void>,
+): Promise<string | undefined> {
+  try { await persistSubmission(); }
+  catch (error) {
+    job.persistenceWarning = friendlyStorageError(error);
+    console.warn(`[generation] Job ${job.id} accepted but metadata save failed: ${job.persistenceWarning}`);
+  } finally {
+    // Once the GPU accepted a job it must remain observed, even if local
+    // metadata storage has filled up. Never invite a duplicate submission.
+    startComfyPolling(job, onCompleted, onFailed);
+  }
+  return job.persistenceWarning;
+}
 
 export function startComfyPolling(
   job: GenerationJob,
@@ -609,6 +639,14 @@ export function startComfyPolling(
   const startTime = job.startedAt ?? Date.now();
   let currentInterval = POLL_INITIAL_MS;
   let polling = false;
+  const reportFailure = async (reason: string, duration: string) => {
+    try { await onFailed(reason, duration); }
+    catch (error) {
+      // The in-memory failure remains pollable even when full storage prevents
+      // writing its persistent record. Never reject the timer callback.
+      console.warn(`[generation] Could not persist failure for ${job.id}: ${friendlyStorageError(error)}`);
+    }
+  };
 
   const poll = async () => {
     if (polling) {
@@ -627,6 +665,10 @@ export function startComfyPolling(
       if (Date.now() - startTime > 15 * 60_000) throw new Error("ComfyUI job exceeded the 15 minute runtime limit");
       const result = await fetchComfyHistory(job.promptId!);
       if (result.status === "running") {
+        try {
+          const queue = await getComfyUIClient().getQueue?.();
+          current.stage = queue?.pending.includes(job.promptId!) ? "queued" : current.operation === "upscale" ? "upscaling" : "generating";
+        } catch { /* History remains authoritative if queue inspection is unavailable. */ }
         polling = false;
         // Increase interval with backoff
         currentInterval = Math.min(currentInterval * POLL_BACKOFF, POLL_MAX_MS);
@@ -643,13 +685,14 @@ export function startComfyPolling(
         const failed: GenerationJob = {
           ...current,
           status: "failed",
+          stage: "failed",
           completedAt: endTime,
           error: result.error ?? "Generation failed"
         };
         jobs.set(job.id, failed);
         clearJobPoller(job.id);
         polling = false;
-        await onFailed(failed.error ?? "Generation failed", duration);
+        await reportFailure(failed.error ?? "Generation failed", duration);
         return;
       }
 
@@ -657,7 +700,8 @@ export function startComfyPolling(
 
       const done: GenerationJob = {
         ...current,
-        status: "completed",
+        status: "running",
+        stage: "saving",
         completedAt: endTime,
         outputSummary: `${result.outputCount ?? 0} artifact(s)`,
         outputs: result.outputs ?? []
@@ -674,20 +718,22 @@ export function startComfyPolling(
         } output(s)`
       );
       await onCompleted(result.outputCount ?? 0, duration);
+      jobs.set(job.id, { ...done, status: "completed", stage: "completed" });
     } catch (error) {
       const endTime = Date.now();
       const duration = formatDuration(startTime, endTime);
-      const errorMsg = error instanceof Error ? error.message : String(error);
+      const errorMsg = friendlyStorageError(error);
       const failed: GenerationJob = {
         ...current,
         status: "failed",
+        stage: "failed",
         completedAt: endTime,
         error: errorMsg
       };
       jobs.set(job.id, failed);
       clearJobPoller(job.id);
       polling = false;
-      await onFailed(errorMsg, duration);
+      await reportFailure(errorMsg, duration);
     }
   };
 

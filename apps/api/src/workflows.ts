@@ -18,6 +18,22 @@ export const workflowPresets = [
     file: "comfy-zimage-template.json",
   },
   {
+    id: "sdxl-reference",
+    label: "SDXL / Juggernaut · reference image",
+    mode: "image",
+    loader: "CheckpointLoaderSimple",
+    field: "ckpt_name",
+    file: "comfy-sdxl-reference.json",
+  },
+  {
+    id: "z-image-reference",
+    label: "Z-Image-Turbo · reference image",
+    mode: "image",
+    loader: "UNETLoader",
+    field: "unet_name",
+    file: "comfy-zimage-reference.json",
+  },
+  {
     id: "wan22",
     label: "Wan 2.2 5B",
     mode: "video",
@@ -44,7 +60,7 @@ export function workflowPath(
 ): string {
   const preset = getWorkflowPreset(mode, workflowId);
   const configured =
-    preset.id === "z-image-turbo"
+    preset.id.endsWith("-reference") ? undefined : preset.id === "z-image-turbo"
       ? process.env.COMFY_ZIMAGE_WORKFLOW_PATH
       : mode === "image"
         ? (process.env.COMFY_IMAGE_WORKFLOW_PATH ??
@@ -61,7 +77,7 @@ export function workflowPath(
     : path.join(process.cwd(), "apps", "api", configured);
 }
 export function matchesWorkflowModel(id: string, filename: string): boolean {
-  if (id === "z-image-turbo")
+  if (id === "z-image-turbo" || id === "z-image-reference")
     return /(?:^|[/\\])z[_-]image[_-]turbo.*\.safetensors$/i.test(filename);
   if (id === "wan22")
     return /(?:^|[/\\])wan2[._-]2[_-]ti2v[_-]5b.*\.safetensors$/i.test(

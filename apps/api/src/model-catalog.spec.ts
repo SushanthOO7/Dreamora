@@ -12,7 +12,8 @@ it("discovers workflow-specific models without environment defaults", async () =
   expect(
     result.models.find((m) => m.filename === "z_image_turbo_bf16.safetensors")
       ?.workflowIds,
-  ).toEqual(["z-image-turbo"]);
+  ).toEqual(["z-image-turbo", "z-image-reference"]);
+  expect(result.workflows.find(w => w.id === "z-image-reference")).toMatchObject({ available: true, requiresReference: true });
   expect(
     result.models.find((m) => m.filename === "Juggernaut-XI.safetensors")
       ?.workflowIds,
